@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<script data-wiki-auth>(function(){var ok=false;try{ok=sessionStorage.getItem('wiki-auth')==='590c783dce35634a13f99f7b25482678536c9a39cf153f1bb83554aa0362e5d1'}catch(e){}if(!ok){document.documentElement.className+=' locked';document.documentElement.style.display='none';location.replace('../index.html?next='+encodeURIComponent(location.href));}})();</script>
+<title>資料庫索引：怎麼加、加在哪、為什麼會失效｜我的筆記 Wiki</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Kalam:wght@400;700&family=Patrick+Hand&family=LXGW+WenKai+TC:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/code.css">
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body class="page-note">
+<div class="desk">
+<nav class="crumbs"><a href="../index.html">&larr; 筆記本首頁</a><span>/</span><a href="../index.html#cat-%E8%B3%87%E6%96%99%E5%BA%AB">資料庫</a></nav>
+<div class="layout">
+<article class="notebook">
+<div class="spiral"></div><div class="tape left"></div><div class="tape right"></div>
+<header class="note-head"><a class="cat-tag" href="../index.html#cat-%E8%B3%87%E6%96%99%E5%BA%AB">資料庫</a><br><h1 class="title">資料庫索引：怎麼加、加在哪、為什麼會失效</h1></header>
+<details class="toc-inline"><summary>目錄</summary><ul><li class="lv2"><a href="#s-1">先講結論</a></li><li class="lv2"><a href="#s-2">索引到底是什麼</a></li><li class="lv3"><a href="#s-3">兩個要知道的實作差異</a></li><li class="lv2"><a href="#s-4">怎麼加：語法</a></li><li class="lv3"><a href="#s-5">在正式環境的大表上加索引</a></li><li class="lv2"><a href="#s-6">加在哪：從查詢反推</a></li><li class="lv3"><a href="#s-7">鑑別度：能篩掉多少資料</a></li><li class="lv2"><a href="#s-8">複合索引：順序就是一切</a></li><li class="lv3"><a href="#s-9">最左前綴</a></li><li class="lv3"><a href="#s-10">欄位怎麼排：等值、排序、範圍</a></li><li class="lv3"><a href="#s-11">重複的索引</a></li><li class="lv3"><a href="#s-12">覆蓋索引</a></li><li class="lv2"><a href="#s-13">什麼情況索引用不上</a></li><li class="lv2"><a href="#s-14">索引的代價</a></li><li class="lv3"><a href="#s-15">找出沒在用的索引</a></li><li class="lv2"><a href="#s-16">用 EXPLAIN 驗證</a></li><li class="lv2"><a href="#s-17">B-tree 以外的索引</a></li><li class="lv2"><a href="#s-18">實務流程</a></li><li class="lv2"><a href="#s-19">檢查清單</a></li><li class="lv2"><a href="#s-20">參考</a></li></ul></details>
+<div class="content">
+<blockquote>
+<p>索引的規則看起來很多條：最左前綴、等值放前面、不要包函式、<code>LIKE</code> 不能以 <code>%</code> 開頭……其實全部來自同一件事：<strong>索引是一份排好序的副本</strong>。記住這句話，每一條規則都能自己推出來，不用背。</p>
+</blockquote>
+<h2 id="s-1">先講結論</h2>
+<ul>
+<li>索引（index）是把某幾個欄位的值<strong>另外排序存一份</strong>，每一筆附上「原本那一列在哪」。查詢快，是因為排好序的東西可以二分搜尋，不必整張表看過一遍。</li>
+<li>該不該加，看的是<strong>查詢</strong>，不是資料表。先有慢的 SQL，才有要加的索引。</li>
+<li>複合索引的欄位順序決定它能服務哪些查詢：<strong>等值條件在前，排序欄位居中，範圍條件在後</strong>。</li>
+<li>查詢條件只要讓資料庫「沒辦法拿排序後的值直接比對」，索引就用不上：欄位包函式、欄位做運算、型別不一致、<code>LIKE '%…'</code> 都是這個原因。</li>
+<li>索引不是免費的：每一次寫入都要同步維護每一個索引。加之前、加之後都用 <code>EXPLAIN</code> 確認，不要憑感覺。</li>
+</ul>
+<h2 id="s-2">索引到底是什麼</h2>
+<p>沒有索引時，<code>WHERE email = 'a@example.com'</code> 只能把整張表從頭掃到尾，一百萬列就比對一百萬次，這叫全表掃描（full table scan）。</p>
+<p>建了 <code>email</code> 的索引之後，資料庫多維護一個結構：所有 <code>email</code> 值依序排好，每個值帶著一個指向原始資料列的位置。主流關聯式資料庫預設用的結構是 B-tree（實作上多半是 B+tree），這個結構 1970 年代初就出現了，至今仍是預設選擇，原因是它同時滿足三件事：</p>
+<ul>
+<li><strong>找單一值很快</strong>：樹的高度很矮，百萬到上億列通常也只要走三到四層。</li>
+<li><strong>找一段範圍也很快</strong>：葉節點依序相連，找到起點後往後讀就好。</li>
+<li><strong>資料本身已經排序</strong>：<code>ORDER BY</code> 可以直接沿用，不必另外排。</li>
+</ul>
+<p>一本書後面的名詞索引是最貼切的比喻：名詞照字母排好，旁邊寫頁碼。它能很快回答「<code>B-tree</code> 在哪幾頁」，卻完全幫不上「哪些名詞是以 <code>tree</code> 結尾」，因為它不是照結尾排的。後面所有「索引失效」的情況都是這個道理。</p>
+<h3 id="s-3">兩個要知道的實作差異</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th></th>
+<th>MySQL（InnoDB）</th>
+<th>PostgreSQL</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>資料本體怎麼放</td>
+<td>資料列直接存在主鍵索引裡（叢集索引，clustered index）</td>
+<td>資料列放在獨立的堆積（heap），所有索引都指過去</td>
+</tr>
+<tr>
+<td>次要索引存什麼</td>
+<td>索引欄位 + <strong>主鍵值</strong>，查到後再拿主鍵去主鍵索引取整列（俗稱「回表」）</td>
+<td>索引欄位 + 資料列的實體位置</td>
+</tr>
+<tr>
+<td>對設計的影響</td>
+<td>主鍵越長，每個次要索引都跟著變大；主鍵最好短且遞增</td>
+<td>主鍵長短不影響其他索引的大小</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="s-4">怎麼加：語法</h2>
+<pre class="code"><span class="code-lang">sql</span><code><span class="c1">-- 一般索引</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">idx_users_email</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="p">(</span><span class="n">email</span><span class="p">);</span>
+
+<span class="c1">-- 唯一索引：加速查詢，同時保證值不重複</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">UNIQUE</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">uk_users_email</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="p">(</span><span class="n">email</span><span class="p">);</span>
+
+<span class="c1">-- 複合索引（多個欄位，順序有意義）</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">idx_orders_user_created</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">orders</span><span class="w"> </span><span class="p">(</span><span class="n">user_id</span><span class="p">,</span><span class="w"> </span><span class="n">created_at</span><span class="p">);</span>
+
+<span class="c1">-- MySQL 也可以用 ALTER TABLE</span>
+<span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">orders</span><span class="w"> </span><span class="k">ADD</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">idx_status</span><span class="w"> </span><span class="p">(</span><span class="n">status</span><span class="p">);</span>
+
+<span class="c1">-- 刪除</span>
+<span class="k">DROP</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">idx_users_email</span><span class="p">;</span><span class="w">            </span><span class="c1">-- PostgreSQL</span>
+<span class="k">DROP</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">idx_users_email</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">users</span><span class="p">;</span><span class="w">   </span><span class="c1">-- MySQL</span>
+</code></pre>
+<p>命名沒有強制規定，常見慣例是 <code>idx_&lt;表&gt;_&lt;欄位&gt;</code>、唯一索引用 <code>uk_</code> 或 <code>uniq_</code> 開頭。重點是看名字就知道它蓋了哪些欄位。</p>
+<h3 id="s-5">在正式環境的大表上加索引</h3>
+<p>建索引要讀完整張表，大表可能跑幾分鐘到幾小時。這段時間會不會擋住寫入，兩個資料庫的預設行為不同：</p>
+<p><strong>PostgreSQL</strong>：一般的 <code>CREATE INDEX</code> 會在建立期間擋住該表的寫入（讀取不受影響）。正式環境要用：</p>
+<pre class="code"><span class="code-lang">sql</span><code><span class="k">CREATE</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">CONCURRENTLY</span><span class="w"> </span><span class="n">idx_orders_status</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">orders</span><span class="w"> </span><span class="p">(</span><span class="n">status</span><span class="p">);</span>
+</code></pre>
+<p>常見的說法是它「不鎖表」，精確一點是<strong>不擋寫入</strong>，代價如下：</p>
+<ul>
+<li>比一般建法慢，因為要掃兩次表並等待進行中的交易結束。</li>
+<li>不能放在交易區塊（<code>BEGIN … COMMIT</code>）裡執行，很多 migration 工具預設會包交易，要另外關掉。</li>
+<li>中途失敗會留下一個標記為 <code>INVALID</code> 的殘骸索引，它不會被查詢使用，卻仍然拖慢寫入。要先 <code>DROP INDEX</code> 再重建。</li>
+<li>刪除也有對應的 <code>DROP INDEX CONCURRENTLY</code>。</li>
+</ul>
+<p><strong>MySQL（InnoDB）</strong>：5.6 之後加次要索引預設就是線上 DDL，建立期間允許讀寫。可以把期望寫明，做不到時讓它直接報錯而不是默默鎖表：</p>
+<pre class="code"><span class="code-lang">sql</span><code><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">orders</span><span class="w"> </span><span class="k">ADD</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">idx_status</span><span class="w"> </span><span class="p">(</span><span class="n">status</span><span class="p">),</span><span class="w"> </span><span class="n">ALGORITHM</span><span class="o">=</span><span class="n">INPLACE</span><span class="p">,</span><span class="w"> </span><span class="k">LOCK</span><span class="o">=</span><span class="k">NONE</span><span class="p">;</span>
+</code></pre>
+<p>要注意的是它在開始和結束時仍需要短暫取得中繼資料鎖（metadata lock），如果當下有一筆跑很久的交易佔著這張表，<code>ALTER</code> 會卡住，並讓後面所有查詢排隊。動手前先確認沒有長交易。</p>
+<h2 id="s-6">加在哪：從查詢反推</h2>
+<p>索引是為查詢服務的。看一個欄位「重不重要」沒有意義，要看的是實際跑的 SQL 裡，它出現在哪個位置。</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>欄位出現的位置</th>
+<th>為什麼索引有幫助</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>WHERE</code> 的條件</td>
+<td>直接定位到符合的列，不必全掃</td>
+</tr>
+<tr>
+<td><code>JOIN</code> 的連接欄位（外鍵）</td>
+<td>每拿到一筆外層資料，都要去內層表找對應列；沒有索引就是每次全掃</td>
+</tr>
+<tr>
+<td><code>ORDER BY</code>、<code>GROUP BY</code></td>
+<td>索引本身已排序，可以省掉排序步驟，搭配 <code>LIMIT</code> 時效果特別明顯</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>外鍵要自己留意</strong>：PostgreSQL 建立外鍵限制時，<strong>不會</strong>自動幫參照方的欄位（例如 <code>orders.user_id</code>）建索引。這不只影響 <code>JOIN</code>，刪除或更新父表的一列時，資料庫也得到子表找有沒有參照它的資料，沒有索引就會很慢。MySQL 的 InnoDB 則會在建立外鍵時自動補上索引。</p>
+<h3 id="s-7">鑑別度：能篩掉多少資料</h3>
+<p>索引的價值在於「一下子排除大部分資料」。一個欄位的值越分散（例如 email、訂單編號），用它篩選後剩下的列越少，索引越有用；這個性質叫鑑別度或選擇性（selectivity）。</p>
+<p><code>gender</code>、<code>is_deleted</code> 這種只有兩三種值的欄位，單獨建索引通常沒用。原因是：用索引找到的每一筆都要再回去取完整資料列，這是隨機讀取；如果符合條件的資料佔了表的一大部分，一筆一筆跳著讀反而比順著掃完整張表慢，最佳化器會直接放棄這個索引。</p>
+<p>但「低鑑別度就不要建」不是鐵律，有兩個例外：</p>
+<ul>
+<li>
+<p><strong>資料分布很偏</strong>：<code>status</code> 只有三種值，但 99% 是 <code>done</code>，而查詢永遠是找那 1% 的 <code>pending</code>。這時索引很有用。PostgreSQL 可以更進一步用部分索引（partial index）只索引需要的那些列，體積小、維護成本低：</p>
+<pre class="code"><span class="code-lang">sql</span><code><span class="k">CREATE</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">idx_orders_pending</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">orders</span><span class="w"> </span><span class="p">(</span><span class="n">created_at</span><span class="p">)</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">status</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">&#39;pending&#39;</span><span class="p">;</span>
+</code></pre>
+</li>
+<li>
+<p><strong>當作複合索引的一部分</strong>：<code>(tenant_id, is_deleted, created_at)</code> 這種組合裡，低鑑別度欄位可以幫忙把範圍縮得更準。</p>
+</li>
+</ul>
+<h2 id="s-8">複合索引：順序就是一切</h2>
+<p>複合索引 <code>(a, b, c)</code> 的排序方式和電話簿一樣：先照 <code>a</code> 排，<code>a</code> 相同的再照 <code>b</code> 排，<code>b</code> 也相同的才照 <code>c</code> 排。</p>
+<h3 id="s-9">最左前綴</h3>
+<p>因為是這樣排的，所以：</p>
+<ul>
+<li>查 <code>a</code>、查 <code>a + b</code>、查 <code>a + b + c</code>：符合的資料在索引裡是<strong>連續的一段</strong>，可以直接定位。</li>
+<li>只查 <code>b</code> 或只查 <code>c</code>：符合的資料<strong>散落在整個索引各處</strong>，沒辦法定位。</li>
+</ul>
+<figure class="diagram"><svg viewBox="0 0 760 320" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="複合索引依 user_id 再依 created_at 排序；同時指定 user_id 與 created_at 時命中的列是連續的一段，只指定 created_at 時命中的列分散在各處">
+<g text-anchor="middle" fill="#2c2c2c" font-size="13">
+<text x="200" y="24" font-weight="700">WHERE user_id = 2 AND created_at &gt; '03-01'</text>
+<text x="560" y="24" font-weight="700">WHERE created_at &gt; '03-01'</text>
+<text x="200" y="46" font-size="11.5" fill="#6b6457">索引內容（已排序）</text>
+<text x="560" y="46" font-size="11.5" fill="#6b6457">索引內容（已排序）</text>
+</g>
+<g fill="#fffdf5" stroke="#2c2c2c" stroke-width="1.5">
+<rect x="90" y="58" width="220" height="20"/><rect x="90" y="82" width="220" height="20"/><rect x="90" y="106" width="220" height="20"/><rect x="90" y="130" width="220" height="20"/><rect x="90" y="154" width="220" height="20"/><rect x="90" y="226" width="220" height="20"/><rect x="90" y="250" width="220" height="20"/>
+<rect x="450" y="58" width="220" height="20"/><rect x="450" y="82" width="220" height="20"/><rect x="450" y="130" width="220" height="20"/><rect x="450" y="154" width="220" height="20"/><rect x="450" y="226" width="220" height="20"/>
+</g>
+<g fill="#f6d5cf" stroke="#c0392b" stroke-width="2">
+<rect x="90" y="178" width="220" height="20"/><rect x="90" y="202" width="220" height="20"/>
+<rect x="450" y="106" width="220" height="20"/><rect x="450" y="178" width="220" height="20"/><rect x="450" y="202" width="220" height="20"/><rect x="450" y="250" width="220" height="20"/>
+</g>
+<g text-anchor="middle" fill="#2c2c2c" font-size="12.5" font-family="monospace">
+<text x="200" y="73">(1, 01-05)</text><text x="200" y="97">(1, 02-11)</text><text x="200" y="121">(1, 03-20)</text><text x="200" y="145">(2, 01-08)</text><text x="200" y="169">(2, 02-02)</text><text x="200" y="193">(2, 03-09)</text><text x="200" y="217">(2, 04-15)</text><text x="200" y="241">(3, 01-30)</text><text x="200" y="265">(3, 03-12)</text>
+<text x="560" y="73">(1, 01-05)</text><text x="560" y="97">(1, 02-11)</text><text x="560" y="121">(1, 03-20)</text><text x="560" y="145">(2, 01-08)</text><text x="560" y="169">(2, 02-02)</text><text x="560" y="193">(2, 03-09)</text><text x="560" y="217">(2, 04-15)</text><text x="560" y="241">(3, 01-30)</text><text x="560" y="265">(3, 03-12)</text>
+</g>
+<g text-anchor="middle" font-size="12.5">
+<text x="200" y="298" fill="#c0392b" font-weight="700">命中的列連在一起：定位起點後往下讀</text>
+<text x="560" y="298" fill="#c0392b" font-weight="700">命中的列四散：只能整個索引掃過</text>
+</g>
+</svg><figcaption>同一個索引 (user_id, created_at)，兩種查詢命中的位置：左邊連續，右邊分散</figcaption></figure>
+<p>最左前綴是很好的直覺，但實際上有兩個補充：</p>
+<ul>
+<li>沒有帶到最左欄位時，資料庫不一定完全不用這個索引，而是可能<strong>把整個索引掃一遍</strong>（比掃整張表小一點，但仍然不是定位）。</li>
+<li>新版本有跳躍掃描（skip scan）：當最左欄位的不同值很少時，資料庫會針對每個值各做一次定位。MySQL 8.0.13 起支援，PostgreSQL 18 起支援。它是補救手段，不能當成設計依據。</li>
+</ul>
+<h3 id="s-10">欄位怎麼排：等值、排序、範圍</h3>
+<p>一個好記的順序：</p>
+<ol>
+<li><strong>等值條件（<code>=</code>、<code>IN</code>）的欄位放最前面</strong>。</li>
+<li><strong><code>ORDER BY</code> 的欄位放中間</strong>。</li>
+<li><strong>範圍條件（<code>&gt;</code>、<code>&lt;</code>、<code>BETWEEN</code>）的欄位放最後</strong>。</li>
+</ol>
+<p>原因還是排序。等值條件把範圍縮到「某個值底下」，在那個範圍內下一個欄位仍然是排好的；範圍條件一旦出現，後面的欄位在這一段裡就不再有序，沒辦法繼續用來定位或排序。</p>
+<pre class="code"><span class="code-lang">sql</span><code><span class="c1">-- 查詢</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">orders</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="n">user_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="n">created_at</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="s1">&#39;2026-01-01&#39;</span><span class="p">;</span>
+
+<span class="c1">-- 適合：先用 user_id 定位，再在其中依時間取一段</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">idx_orders_user_created</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">orders</span><span class="w"> </span><span class="p">(</span><span class="n">user_id</span><span class="p">,</span><span class="w"> </span><span class="n">created_at</span><span class="p">);</span>
+
+<span class="c1">-- 不適合：先依時間取出一大段，裡面的 user_id 是亂的，只能逐筆過濾</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">idx_orders_created_user</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">orders</span><span class="w"> </span><span class="p">(</span><span class="n">created_at</span><span class="p">,</span><span class="w"> </span><span class="n">user_id</span><span class="p">);</span>
+</code></pre>
+<p>有排序時同理。<code>WHERE user_id = 1 ORDER BY created_at DESC LIMIT 20</code> 配上 <code>(user_id, created_at)</code>，資料庫可以直接從索引尾端往回讀 20 筆就結束，連排序都不用做。</p>
+<h3 id="s-11">重複的索引</h3>
+<p>已經有 <code>(a, b)</code>，通常就不需要再單獨建 <code>(a)</code>，因為前者已經能服務只查 <code>a</code> 的查詢。多留一個只是白白增加寫入成本。</p>
+<p>少數例外：<code>(a, b)</code> 很寬而只查 <code>a</code> 的查詢又極度頻繁時，較小的 <code>(a)</code> 會稍微快一點。這種情況要量過再決定，不是預設做法。</p>
+<h3 id="s-12">覆蓋索引</h3>
+<p>如果查詢需要的欄位<strong>全部都在索引裡</strong>，資料庫就不必回去取原始資料列，這叫覆蓋索引（covering index），是很有效的加速手段。</p>
+<pre class="code"><span class="code-lang">sql</span><code><span class="c1">-- 只要 user_id 和 created_at，索引 (user_id, created_at) 就夠了</span>
+<span class="k">SELECT</span><span class="w"> </span><span class="n">created_at</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">orders</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">user_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1</span><span class="p">;</span>
+</code></pre>
+<p>這也是「不要寫 <code>SELECT *</code>」的實際理由之一：多選一個索引裡沒有的欄位，就得回表。PostgreSQL 可以用 <code>INCLUDE</code> 把只需要帶出、不需要參與排序的欄位附在索引上：</p>
+<pre class="code"><span class="code-lang">sql</span><code><span class="k">CREATE</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">idx_orders_user_created</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">orders</span><span class="w"> </span><span class="p">(</span><span class="n">user_id</span><span class="p">,</span><span class="w"> </span><span class="n">created_at</span><span class="p">)</span><span class="w"> </span><span class="n">INCLUDE</span><span class="w"> </span><span class="p">(</span><span class="n">total</span><span class="p">);</span>
+</code></pre>
+<h2 id="s-13">什麼情況索引用不上</h2>
+<p>共同原因只有一個：<strong>索引存的是欄位原本的值，並依那個值排序；查詢條件如果比對的不是原值，排序就幫不上忙。</strong></p>
+<pre class="code"><span class="code-lang">sql</span><code><span class="c1">-- 欄位外面包了函式：索引是照 created_at 排的，不是照 YEAR(created_at)</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="k">YEAR</span><span class="p">(</span><span class="n">created_at</span><span class="p">)</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">2026</span><span class="w">                                        </span><span class="c1">-- 用不上</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="n">created_at</span><span class="w"> </span><span class="o">&gt;=</span><span class="w"> </span><span class="s1">&#39;2026-01-01&#39;</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="n">created_at</span><span class="w"> </span><span class="o">&lt;</span><span class="w"> </span><span class="s1">&#39;2027-01-01&#39;</span><span class="w">       </span><span class="c1">-- 可以用</span>
+
+<span class="c1">-- 欄位參與運算</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="n">price</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="mi">2</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">100</span><span class="w">                                                </span><span class="c1">-- 用不上</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="n">price</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">50</span><span class="w">                                                     </span><span class="c1">-- 可以用</span>
+
+<span class="c1">-- 開頭是萬用字元：索引照開頭排，不是照結尾排</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="n">name</span><span class="w"> </span><span class="k">LIKE</span><span class="w"> </span><span class="s1">&#39;%abc&#39;</span><span class="w">                                               </span><span class="c1">-- 用不上</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="n">name</span><span class="w"> </span><span class="k">LIKE</span><span class="w"> </span><span class="s1">&#39;abc%&#39;</span><span class="w">                                               </span><span class="c1">-- 可以用</span>
+
+<span class="c1">-- 型別不一致（phone 是字串欄位，卻拿數字來比）</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="n">phone</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">912345678</span><span class="w">                                              </span><span class="c1">-- MySQL 用不上</span>
+<span class="k">WHERE</span><span class="w"> </span><span class="n">phone</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s1">&#39;912345678&#39;</span><span class="w">                                            </span><span class="c1">-- 可以用</span>
+</code></pre>
+<p>幾點補充：</p>
+<ul>
+<li>
+<p><strong>真的需要比對函式結果時，可以把函式的結果建成索引</strong>。PostgreSQL 稱為表達式索引（expression index），MySQL 8.0.13 起也支援：</p>
+<pre class="code"><span class="code-lang">sql</span><code><span class="k">CREATE</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">idx_users_lower_email</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="p">(</span><span class="k">LOWER</span><span class="p">(</span><span class="n">email</span><span class="p">));</span><span class="w">      </span><span class="c1">-- PostgreSQL</span>
+<span class="k">CREATE</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">idx_users_lower_email</span><span class="w"> </span><span class="k">ON</span><span class="w"> </span><span class="n">users</span><span class="w"> </span><span class="p">((</span><span class="k">LOWER</span><span class="p">(</span><span class="n">email</span><span class="p">)));</span><span class="w">    </span><span class="c1">-- MySQL，注意多一層括號</span>
+</code></pre>
+<p>查詢條件必須和索引裡的寫法一致（<code>WHERE LOWER(email) = …</code>）才會用到。</p>
+</li>
+<li>
+<p><strong>型別不一致在兩個資料庫的表現不同</strong>。MySQL 會把字串欄位的每一個值都轉成數字來比，等於對欄位做了運算，所以索引失效；反過來（數字欄位配字串常數）則沒問題，因為被轉換的是常數。PostgreSQL 不做這種隱式轉換，會直接報錯，問題反而比較早被發現。</p>
+</li>
+<li>
+<p><strong><code>LIKE 'abc%'</code> 在 PostgreSQL 有額外條件</strong>：資料庫的定序（collation）不是 <code>C</code> 時，一般 B-tree 索引不能用於 <code>LIKE</code> 前綴比對，要在建索引時指定 <code>text_pattern_ops</code>（或 <code>varchar_pattern_ops</code>）。</p>
+</li>
+<li>
+<p><strong>真的需要「包含某字串」的搜尋</strong>：B-tree 做不到，要換工具。PostgreSQL 有 <code>pg_trgm</code> 擴充搭配 GIN 索引，MySQL 有 <code>FULLTEXT</code> 索引，資料量大時則交給專門的搜尋引擎。</p>
+</li>
+<li>
+<p><strong><code>OR</code></strong>：<code>WHERE a = 1 OR b = 2</code> 需要 <code>a</code>、<code>b</code> 各有索引，資料庫才有機會分別查完再合併；只要其中一邊沒有索引，整句就是全表掃描。</p>
+</li>
+<li>
+<p><strong>否定條件</strong>（<code>!=</code>、<code>NOT IN</code>）：通常符合的資料太多，就算技術上能用索引，最佳化器多半也會選全表掃描。</p>
+</li>
+</ul>
+<p>還有一種「失效」其實不是失效：<strong>資料庫評估後認為全表掃描比較便宜</strong>。當條件會命中表裡相當大比例的資料，或表本身很小時，這是正確的決定。另一種可能是統計資訊過期，讓最佳化器估錯列數，這時更新統計資訊即可（PostgreSQL 的 <code>ANALYZE &lt;表&gt;</code>、MySQL 的 <code>ANALYZE TABLE &lt;表&gt;</code>）。</p>
+<h2 id="s-14">索引的代價</h2>
+<ul>
+<li><strong>寫入變慢</strong>：每一次 <code>INSERT</code>、<code>DELETE</code>，以及動到索引欄位的 <code>UPDATE</code>，都要同步更新每一個相關的索引。一張表有八個索引，新增一列就是九次寫入。</li>
+<li><strong>佔空間</strong>：索引的總大小超過資料本體並不罕見，也會佔用記憶體裡的快取，把真正常用的資料擠出去。</li>
+<li><strong>小表不需要</strong>：幾千列以內的表，全表掃描就是幾個資料頁的事。就算建了索引，最佳化器也常常不用。</li>
+</ul>
+<p>「一張表的索引控制在 5 個左右」是流傳很廣的經驗值，不是技術上限。真正該問的是：<strong>每一個索引對得上哪一句查詢？</strong> 答不出來的就是候選刪除對象。寫入量很大的表（事件紀錄、流水帳）要更節制，讀多寫少的表可以寬鬆一些。</p>
+<h3 id="s-15">找出沒在用的索引</h3>
+<ul>
+<li>PostgreSQL：<code>pg_stat_user_indexes</code> 的 <code>idx_scan</code> 欄位記錄每個索引被使用的次數，長期為 0 的就是沒在用。</li>
+<li>MySQL：<code>sys.schema_unused_indexes</code> 這個檢視表會列出啟動以來沒被用過的索引。</li>
+</ul>
+<p>兩者都是從上次重啟或重設統計之後開始累計，觀察期要夠長，至少涵蓋月結、報表這類週期性工作。</p>
+<p>刪除之前想先確認影響，MySQL 8.0 可以把索引設為隱形（最佳化器不再使用，但仍持續維護，後悔時馬上能恢復）：</p>
+<pre class="code"><span class="code-lang">sql</span><code><span class="k">ALTER</span><span class="w"> </span><span class="k">TABLE</span><span class="w"> </span><span class="n">orders</span><span class="w"> </span><span class="k">ALTER</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">idx_status</span><span class="w"> </span><span class="n">INVISIBLE</span><span class="p">;</span>
+</code></pre>
+<h2 id="s-16">用 EXPLAIN 驗證</h2>
+<p>加索引前先看現況，加完之後再看一次，確認資料庫真的用了它。</p>
+<pre class="code"><span class="code-lang">sql</span><code><span class="k">EXPLAIN</span><span class="w"> </span><span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">orders</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">user_id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1</span><span class="p">;</span>
+</code></pre>
+<p><strong>MySQL 主要看這幾欄：</strong></p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>欄位</th>
+<th>怎麼讀</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>type</code></td>
+<td><code>ALL</code> 是全表掃描；<code>index</code> 是掃完整個索引（也不算好）；<code>range</code>、<code>ref</code>、<code>eq_ref</code>、<code>const</code> 才是真正的定位</td>
+</tr>
+<tr>
+<td><code>key</code></td>
+<td>實際使用的索引，<code>NULL</code> 代表沒用到</td>
+</tr>
+<tr>
+<td><code>rows</code></td>
+<td>估計要檢查的列數，越接近實際回傳的筆數越好</td>
+</tr>
+<tr>
+<td><code>Extra</code></td>
+<td><code>Using index</code> 表示覆蓋索引；<code>Using filesort</code> 表示另外做了排序；<code>Using temporary</code> 表示用了暫存表</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>PostgreSQL 看每個節點的名稱：</strong></p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>節點</th>
+<th>意思</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>Seq Scan</code></td>
+<td>全表掃描</td>
+</tr>
+<tr>
+<td><code>Index Scan</code></td>
+<td>用索引定位，再回去取資料列</td>
+</tr>
+<tr>
+<td><code>Index Only Scan</code></td>
+<td>只讀索引就夠（覆蓋索引）</td>
+</tr>
+<tr>
+<td><code>Bitmap Index Scan</code> + <code>Bitmap Heap Scan</code></td>
+<td>先從索引收集符合的位置，再依實體順序一次取回；命中筆數中等時常見</td>
+</tr>
+</tbody>
+</table></div>
+<p><code>EXPLAIN</code> 顯示的是<strong>估計</strong>。<code>EXPLAIN ANALYZE</code> 會真的執行查詢並回報實際時間與列數（PostgreSQL 一直都有，MySQL 8.0.18 起支援）。因為是真的執行，對 <code>UPDATE</code>、<code>DELETE</code> 使用時資料會真的被改掉，要包在交易裡再 <code>ROLLBACK</code>。</p>
+<p>看到 <code>Seq Scan</code> 或 <code>ALL</code> 不代表一定有問題：小表、或查詢本來就要取回大部分資料時，這就是最好的做法。要看的是估計列數和實際是否相稱、時間花在哪一個步驟。</p>
+<h2 id="s-17">B-tree 以外的索引</h2>
+<p>上面講的規則都是針對 B-tree。它涵蓋了絕大多數需求，但有些查詢它天生不擅長：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>需求</th>
+<th>適合的索引</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>文章內容的關鍵字搜尋</td>
+<td>全文索引（MySQL <code>FULLTEXT</code>、PostgreSQL GIN 搭配 <code>tsvector</code>）</td>
+</tr>
+<tr>
+<td>JSON 欄位內的鍵值、陣列是否包含某元素</td>
+<td>PostgreSQL GIN；MySQL 多值索引</td>
+</tr>
+<tr>
+<td>地理位置、範圍重疊</td>
+<td>空間索引（MySQL <code>SPATIAL</code>、PostgreSQL GiST）</td>
+</tr>
+<tr>
+<td>超大且依時間遞增寫入的表，只需要粗略縮小範圍</td>
+<td>PostgreSQL BRIN（體積極小）</td>
+</tr>
+<tr>
+<td>只做等值比對</td>
+<td>雜湊索引存在，但 B-tree 幾乎一樣快又支援範圍，實務上很少需要</td>
+</tr>
+</tbody>
+</table></div>
+<h2 id="s-18">實務流程</h2>
+<ol>
+<li><strong>找出慢的 SQL</strong>：MySQL 開慢查詢日誌（slow query log），PostgreSQL 用 <code>pg_stat_statements</code>。優先處理「總耗時」最高的，執行次數極多的中等查詢，往往比偶爾跑一次的超慢查詢更值得處理。</li>
+<li><strong><code>EXPLAIN</code> 看執行計畫</strong>：確認是不是全表掃描、估計掃多少列、有沒有額外排序。</li>
+<li><strong>從查詢反推索引</strong>：<code>WHERE</code> 的等值欄位、<code>ORDER BY</code> 欄位、範圍欄位，依序組成複合索引；先看現有索引能不能調整或擴充，不要一律新增。</li>
+<li><strong>在接近正式環境資料量的地方驗證</strong>：測試環境只有幾百筆資料時，最佳化器的選擇會和正式環境完全不同。</li>
+<li><strong>用不擋寫入的方式上線</strong>，然後再跑一次 <code>EXPLAIN</code> 確認真的用上了。</li>
+<li><strong>定期回頭清理</strong>沒在用的和重複的索引。</li>
+</ol>
+<h2 id="s-19">檢查清單</h2>
+<ul>
+<li>這個索引對應的是哪一句查詢？</li>
+<li>複合索引的順序是「等值 → 排序 → 範圍」嗎？</li>
+<li>有沒有被現有索引的前綴涵蓋，或涵蓋了某個現有索引？</li>
+<li>查詢條件有沒有對欄位包函式、做運算、或型別不一致？</li>
+<li>外鍵欄位有索引嗎（PostgreSQL 尤其要檢查）？</li>
+<li>這張表寫入多不多，多一個索引的成本能接受嗎？</li>
+<li>上線方式會不會擋住寫入？</li>
+<li>加完之後 <code>EXPLAIN</code> 看過了嗎？</li>
+</ul>
+<h2 id="s-20">參考</h2>
+<ul>
+<li>PostgreSQL 官方文件：<a target="_blank" rel="noopener noreferrer" href="https://www.postgresql.org/docs/current/indexes.html">Indexes</a>、<a target="_blank" rel="noopener noreferrer" href="https://www.postgresql.org/docs/current/sql-createindex.html">CREATE INDEX</a>、<a target="_blank" rel="noopener noreferrer" href="https://www.postgresql.org/docs/current/using-explain.html">Using EXPLAIN</a></li>
+<li>MySQL 官方文件：<a target="_blank" rel="noopener noreferrer" href="https://dev.mysql.com/doc/refman/8.4/en/optimization-indexes.html">Optimization and Indexes</a>、<a target="_blank" rel="noopener noreferrer" href="https://dev.mysql.com/doc/refman/8.4/en/explain-output.html">EXPLAIN Output Format</a>、<a target="_blank" rel="noopener noreferrer" href="https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html">Online DDL Operations</a></li>
+<li>Markus Winand，<a target="_blank" rel="noopener noreferrer" href="https://use-the-index-luke.com/">Use The Index, Luke</a>：以索引為主軸講 SQL 效能的免費線上書</li>
+</ul>
+</div>
+<div class="folded-corner"></div>
+</article>
+<aside class="toc"><h2>目錄</h2><ul><li class="lv2"><a href="#s-1">先講結論</a></li><li class="lv2"><a href="#s-2">索引到底是什麼</a></li><li class="lv3"><a href="#s-3">兩個要知道的實作差異</a></li><li class="lv2"><a href="#s-4">怎麼加：語法</a></li><li class="lv3"><a href="#s-5">在正式環境的大表上加索引</a></li><li class="lv2"><a href="#s-6">加在哪：從查詢反推</a></li><li class="lv3"><a href="#s-7">鑑別度：能篩掉多少資料</a></li><li class="lv2"><a href="#s-8">複合索引：順序就是一切</a></li><li class="lv3"><a href="#s-9">最左前綴</a></li><li class="lv3"><a href="#s-10">欄位怎麼排：等值、排序、範圍</a></li><li class="lv3"><a href="#s-11">重複的索引</a></li><li class="lv3"><a href="#s-12">覆蓋索引</a></li><li class="lv2"><a href="#s-13">什麼情況索引用不上</a></li><li class="lv2"><a href="#s-14">索引的代價</a></li><li class="lv3"><a href="#s-15">找出沒在用的索引</a></li><li class="lv2"><a href="#s-16">用 EXPLAIN 驗證</a></li><li class="lv2"><a href="#s-17">B-tree 以外的索引</a></li><li class="lv2"><a href="#s-18">實務流程</a></li><li class="lv2"><a href="#s-19">檢查清單</a></li><li class="lv2"><a href="#s-20">參考</a></li></ul></aside>
+</div>
+</div>
+</body>
+</html>
