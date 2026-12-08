@@ -44,6 +44,16 @@
   {
     "source": "",
     "static": true,
+    "title": "bot_local.py 逐塊講解：本地模型聊天機器人與三層記憶",
+    "category": "項目講解",
+    "file": "項目講解/bot_local_explained.html",
+    "added": "2026-12-08",
+    "updated": "2026-12-08",
+    "title_override": "bot_local.py 逐塊講解：本地模型聊天機器人與三層記憶"
+  },
+  {
+    "source": "",
+    "static": true,
     "title": "user_system 實作教學",
     "category": "項目講解",
     "file": "項目講解/教學.html",
