@@ -17,6 +17,15 @@
     "updated": "2026-12-09"
   },
   {
+    "source": "",
+    "static": true,
+    "title": "LRU 與 LFU：本地與 Redis 的實現",
+    "category": "系統設計",
+    "file": "系統設計/LRU與LFU：本地與Redis的實現.html",
+    "added": "2026-12-15",
+    "updated": "2026-12-15"
+  },
+  {
     "source": "整理筆記/系統設計入門：一個線上平台背後有哪些系統.md",
     "title": "系統設計入門：一個線上平台背後有哪些系統",
     "category": "系統設計",

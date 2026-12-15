@@ -1,0 +1,786 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<script data-wiki-auth>(function(){var ok=false;try{ok=sessionStorage.getItem('wiki-auth')==='590c783dce35634a13f99f7b25482678536c9a39cf153f1bb83554aa0362e5d1'}catch(e){}if(!ok){document.documentElement.className+=' locked';document.documentElement.style.display='none';location.replace('../index.html?next='+encodeURIComponent(location.href));}})();</script>
+<title>LRU 與 LFU：本地與 Redis 的實現｜我的筆記 Wiki</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Kalam:wght@400;700&family=Patrick+Hand&family=LXGW+WenKai+TC:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/code.css">
+<link rel="stylesheet" href="../assets/style.css">
+<style>
+  .sim-box {
+    background: var(--card);
+    border: 1.5px solid #d9cfb4;
+    border-left: 5px solid var(--ink-purple);
+    border-radius: 4px;
+    padding: 1rem 1.2rem;
+    box-shadow: 2px 3px 6px rgba(0,0,0,0.08);
+  }
+  .sim-controls {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    margin-bottom: 0.9rem;
+  }
+  .sim-btn {
+    font-family: var(--hand-title); font-size: 1rem;
+    padding: 4px 12px; cursor: pointer;
+    background: var(--highlight-yellow); color: var(--ink-black);
+    border: 1.5px solid var(--ink-black);
+    border-radius: 12px 4px 10px 4px;
+  }
+  .sim-btn:hover { background: var(--highlight-orange); }
+  .sim-btn.secondary { background: #f3ede0; }
+  .sim-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 14px;
+  }
+  .sim-panel {
+    background: #fffaf0;
+    border: 1.5px dashed #cfc5a8;
+    border-radius: 4px;
+    padding: 0.75rem 0.9rem;
+  }
+  .sim-panel h5 { margin: 0 0 0.5rem; font-family: var(--hand-title); font-size: 1.15rem; }
+  .sim-slots { display: flex; flex-wrap: wrap; gap: 8px; min-height: 44px; align-items: center; }
+  .sim-slot {
+    padding: 4px 10px; border-radius: 6px;
+    border: 1.5px solid var(--ink-blue); background: #eef6fc;
+    font-family: var(--mono); font-size: 0.85rem;
+  }
+  .sim-slot.victim { border-color: var(--ink-red); background: #fdecea; }
+  .sim-log {
+    margin-top: 0.75rem; font-size: 0.88rem; color: var(--ink-soft);
+    font-family: var(--mono);
+  }
+</style>
+</head>
+<body class="page-note">
+<div class="desk">
+<nav class="crumbs"><a href="../index.html">&larr; 筆記本首頁</a><span>/</span><a href="../index.html#cat-%E7%B3%BB%E7%B5%B1%E8%A8%AD%E8%A8%88">系統設計</a></nav>
+<div class="layout">
+<article class="notebook">
+<div class="spiral"></div><div class="tape left"></div><div class="tape right"></div>
+<header class="note-head">
+  <a class="cat-tag" href="../index.html#cat-%E7%B3%BB%E7%B5%B1%E8%A8%AD%E8%A8%88">系統設計</a><br>
+  <h1 class="title">LRU 與 LFU：本地與 Redis 的實現</h1>
+  <p class="meta"><span>分類：系統設計 / 快取演算法</span><span>更新：2026-12-15</span></p>
+</header>
+
+<details class="toc-inline"><summary>目錄</summary><ul>
+  <li class="lv2"><a href="#s-1">一、基本概念：LRU 與 LFU 差在哪？</a></li>
+  <li class="lv3"><a href="#s-2">具體例子：同一串請求，LRU 與 LFU 踢誰？</a></li>
+  <li class="lv3"><a href="#s-3">驅逐時機與 TTL 的差別</a></li>
+  <li class="lv2"><a href="#s-4">二、本地記憶體實現（精確版）</a></li>
+  <li class="lv3"><a href="#s-5">LRU：雜湊表 + 雙向鏈結串列</a></li>
+  <li class="lv3"><a href="#s-6">LFU：雜湊表 + 依次數分組的串列</a></li>
+  <li class="lv3"><a href="#s-7">互動模擬：動手比較 LRU 與 LFU</a></li>
+  <li class="lv3"><a href="#s-8">本地實現的真正問題</a></li>
+  <li class="lv3"><a href="#s-9">各語言現成工具與範例</a></li>
+  <li class="lv2"><a href="#s-10">三、Redis 實現（近似版）</a></li>
+  <li class="lv3"><a href="#s-11">為什麼 Redis 不用雙向鏈結串列？</a></li>
+  <li class="lv3"><a href="#s-12">Redis 的 LRU：記時間 + 抽樣候選池</a></li>
+  <li class="lv3"><a href="#s-13">Redis 的 LFU：對數計數器 + 時間衰減（4.0+）</a></li>
+  <li class="lv3"><a href="#s-14">Redis 驅逐策略設定（maxmemory-policy）</a></li>
+  <li class="lv2"><a href="#s-15">四、總比較與選型建議</a></li>
+</ul></details>
+
+<div class="content">
+<blockquote>
+<p>快取的空間永遠有限。當記憶體滿了、又有新資料要寫進來時，該把誰踢出去？這篇從最核心的 <strong>LRU</strong> 與 <strong>LFU</strong> 概念出發，先看單機本地記憶體怎麼做到精確 <code>O(1)</code>，再看 <strong>Redis</strong> 為什麼捨棄精確、改用「24 bits 欄位 + 隨機抽樣 + 對數計數」來換取海量 key 下的記憶體與速度。</p>
+</blockquote>
+
+<h2 id="s-1">一、基本概念：LRU 與 LFU 差在哪？</h2>
+<p>一句話區分兩者：<strong>LRU 看「距離上次被讀有多久」，LFU 看「總共被讀了幾次」</strong>。</p>
+
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>比較項目</th>
+  <th>LRU</th>
+  <th>LFU</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><strong>全名</strong></td>
+  <td>Least Recently Used</td>
+  <td>Least Frequently Used</td>
+</tr>
+<tr>
+  <td><strong>中文</strong></td>
+  <td>最近最少使用（更準確說是「最久沒被使用」）</td>
+  <td>最不常使用</td>
+</tr>
+<tr>
+  <td><strong>判斷依據</strong></td>
+  <td><strong>時間</strong>：上次是什麼時候被讀</td>
+  <td><strong>次數</strong>：總共被讀了幾次</td>
+</tr>
+<tr>
+  <td><strong>滿了踢誰</strong></td>
+  <td>最久沒被讀的那個</td>
+  <td>被讀次數最少的（同次數時，踢最舊的）</td>
+</tr>
+<tr>
+  <td><strong>適合場景</strong></td>
+  <td>熱門資料會隨時間變動（新聞、社群動態、即時熱搜）</td>
+  <td>熱門資料相對固定（網站首頁、爆款商品、常駐設定檔）</td>
+</tr>
+<tr>
+  <td><strong>主要弱點</strong></td>
+  <td><strong>怕一次性大量掃描</strong>：跑一次全表掃描或批次匯出，冷門資料瞬間把熱門資料擠掉</td>
+  <td><strong>怕過氣的熱門</strong>：某個過去爆紅的資料累積了超高次數，退燒後仍一直佔著位置</td>
+</tr>
+</tbody>
+</table></div>
+
+<h3 id="s-2">具體例子：同一串請求，LRU 與 LFU 踢誰？</h3>
+<p>假設快取容量只有 <strong>3 格</strong>，依序發生以下請求：</p>
+<ol>
+  <li>寫入 <code>A</code>、<code>B</code>、<code>C</code>，此時快取滿了：<code>{A, B, C}</code>（三者次數皆為 1）。</li>
+  <li>連續讀取 <code>A</code> <strong>5 次</strong>：現在 <code>A</code> 次數 = 6，且剛被讀過。</li>
+  <li>讀取 <code>B</code> <strong>1 次</strong>、讀取 <code>C</code> <strong>1 次</strong>：現在最新順序是 <code>C → B → A</code>，但次數分別是 <code>A(6)、B(2)、C(2)</code>。</li>
+  <li>接著跑一個冷門報表查詢，依序寫入 <code>D</code>、<code>E</code>（各讀 1 次）：</li>
+</ol>
+<ul>
+  <li>在 <strong>LRU</strong> 眼裡：<code>A</code> 比 <code>B</code>、<code>C</code> 更早被讀完，當 <code>D</code>、<code>E</code> 進來時，最久沒用的 <code>A</code> 會先被踢掉，結果<strong>讀了 6 次的熱門資料 A 被掃描流量擠出快取</strong>（快取汙染）。</li>
+  <li>在 <strong>LFU</strong> 眼裡：<code>A</code> 次數是 6，<code>B</code> 與 <code>C</code> 次數是 2，所以會優先踢掉次數少的 <code>B</code>（同次數時比時間，<code>B</code> 比 <code>C</code> 舊），<code>A</code> 穩穩留下。</li>
+</ul>
+
+<p>反過來，如果 <code>A</code> 是「雙 11 活動頁」，活動期間累積了 100 萬次讀取；活動結束後大家改看「聖誕節活動頁 <code>X</code>」，在純 LFU 裡 <code>X</code> 剛進來次數只有 1，如果沒有衰減機制，<code>A</code> 會霸佔快取好幾個月都踢不掉。</p>
+
+<h3 id="s-3">驅逐時機與 TTL 的差別</h3>
+<ul>
+  <li><strong>驅逐（Eviction）的時機</strong>：只有<strong>快取滿了、又要放新資料</strong>時才會觸發，而且一次只踢一個（或直到空間足夠），空出位置就停。只要快取還有空間，就算某筆資料 10 天沒人讀也不會被驅逐。</li>
+  <li><strong>不要和過期（TTL, Time To Live）搞混</strong>：TTL 是為了避免資料「太舊、跟資料庫不同步」，時間一到就失效移除，<strong>跟快取滿不滿完全無關</strong>。</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 220" xmlns="http://www.w3.org/2000/svg">
+  <rect x="12" y="12" width="350" height="196" rx="10" fill="#eef6fc" stroke="#2471a3" stroke-width="2"/>
+  <text x="187" y="40" text-anchor="middle" font-size="16" font-weight="700" fill="#2471a3">LRU 弱點：批次掃描擠掉熱門</text>
+  <rect x="30" y="62" width="60" height="36" rx="6" fill="#fff3a8" stroke="#ca6f1e" stroke-width="2"/>
+  <text x="60" y="85" text-anchor="middle" font-size="13" font-weight="700" fill="#2c2c2c">A (熱)</text>
+  <rect x="102" y="62" width="60" height="36" rx="6" fill="#fff" stroke="#6b6457" stroke-width="1.5"/>
+  <text x="132" y="85" text-anchor="middle" font-size="13" fill="#2c2c2c">B</text>
+  <rect x="174" y="62" width="60" height="36" rx="6" fill="#fff" stroke="#6b6457" stroke-width="1.5"/>
+  <text x="204" y="85" text-anchor="middle" font-size="13" fill="#2c2c2c">C</text>
+  <text x="255" y="85" font-size="13" fill="#c0392b" font-weight="700">← 進來 D, E</text>
+  <path d="M 187 108 L 187 132" stroke="#2471a3" stroke-width="2" marker-end="url(#arrowB)"/>
+  <rect x="30" y="142" width="60" height="36" rx="6" fill="#d4efdf" stroke="#1e8449" stroke-width="2"/>
+  <text x="60" y="165" text-anchor="middle" font-size="13" font-weight="700" fill="#1e8449">E (冷)</text>
+  <rect x="102" y="142" width="60" height="36" rx="6" fill="#d4efdf" stroke="#1e8449" stroke-width="2"/>
+  <text x="132" y="165" text-anchor="middle" font-size="13" font-weight="700" fill="#1e8449">D (冷)</text>
+  <rect x="174" y="142" width="60" height="36" rx="6" fill="#fff" stroke="#6b6457" stroke-width="1.5"/>
+  <text x="204" y="165" text-anchor="middle" font-size="13" fill="#2c2c2c">C</text>
+  <text x="248" y="165" font-size="12" fill="#c0392b" font-weight="700">A 被踢出了！</text>
+
+  <rect x="398" y="12" width="350" height="196" rx="10" fill="#fdf2e9" stroke="#ca6f1e" stroke-width="2"/>
+  <text x="573" y="40" text-anchor="middle" font-size="16" font-weight="700" fill="#ca6f1e">LFU 弱點：過氣熱門霸佔位置</text>
+  <rect x="416" y="62" width="110" height="36" rx="6" fill="#fdecea" stroke="#c0392b" stroke-width="2"/>
+  <text x="471" y="85" text-anchor="middle" font-size="13" font-weight="700" fill="#c0392b">舊爆款: 99萬次</text>
+  <rect x="538" y="62" width="90" height="36" rx="6" fill="#fff" stroke="#6b6457" stroke-width="1.5"/>
+  <text x="583" y="85" text-anchor="middle" font-size="13" fill="#2c2c2c">B: 5次</text>
+  <rect x="640" y="62" width="90" height="36" rx="6" fill="#fff" stroke="#6b6457" stroke-width="1.5"/>
+  <text x="685" y="85" text-anchor="middle" font-size="13" fill="#2c2c2c">C: 3次</text>
+  <path d="M 573 108 L 573 132" stroke="#ca6f1e" stroke-width="2" marker-end="url(#arrowO)"/>
+  <text x="573" y="158" text-anchor="middle" font-size="13" fill="#2c2c2c">新熱門 X 剛進來只有 1 次</text>
+  <text x="573" y="180" text-anchor="middle" font-size="13" font-weight="700" fill="#c0392b">「舊爆款」早已沒人點，卻永遠踢不掉</text>
+
+  <defs>
+    <marker id="arrowB" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#2471a3"/></marker>
+    <marker id="arrowO" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#ca6f1e"/></marker>
+  </defs>
+</svg>
+<figcaption>圖 1：LRU 與 LFU 各自的經典盲點</figcaption>
+</figure>
+
+<h2 id="s-4">二、本地記憶體實現（精確版）</h2>
+<p>在單一程序（例如 Java、Go、Python 服務）的本地記憶體裡，資料量通常在幾千到幾十萬筆之間，我們追求<strong>精確</strong>且所有操作都是 <strong>O(1)</strong>。</p>
+
+<h3 id="s-5">LRU：雜湊表 + 雙向鏈結串列</h3>
+<p>要同時做到「快速找到資料」和「快速調整使用順序」，單一資料結構做不到：</p>
+<ul>
+  <li><strong>雜湊表（HashMap）</strong>：<code>key → 節點指標</code>，負責 <code>O(1)</code> 找到節點。</li>
+  <li><strong>雙向鏈結串列（Doubly Linked List）</strong>：依最近使用時間排序。頭部放「最新使用」，尾部放「最久沒用」。</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" xmlns="http://www.w3.org/2000/svg">
+  <text x="20" y="30" font-size="15" font-weight="700" fill="#2471a3">HashMap（O(1) 定位節點）</text>
+  <rect x="20" y="45" width="130" height="190" rx="6" fill="#fff" stroke="#2471a3" stroke-width="2"/>
+  <rect x="32" y="60" width="106" height="32" rx="4" fill="#eef6fc" stroke="#2471a3"/>
+  <text x="85" y="81" text-anchor="middle" font-size="13" font-family="monospace">key "D" →</text>
+  <rect x="32" y="102" width="106" height="32" rx="4" fill="#eef6fc" stroke="#2471a3"/>
+  <text x="85" y="123" text-anchor="middle" font-size="13" font-family="monospace">key "C" →</text>
+  <rect x="32" y="144" width="106" height="32" rx="4" fill="#fff3a8" stroke="#ca6f1e" stroke-width="2"/>
+  <text x="85" y="165" text-anchor="middle" font-size="13" font-family="monospace" font-weight="700">key "A" →</text>
+  <rect x="32" y="186" width="106" height="32" rx="4" fill="#eef6fc" stroke="#2471a3"/>
+  <text x="85" y="207" text-anchor="middle" font-size="13" font-family="monospace">key "B" →</text>
+
+  <text x="210" y="30" font-size="15" font-weight="700" fill="#1e8449">雙向鏈結串列（頭最新 ⇄ 尾最久）</text>
+  <rect x="200" y="55" width="66" height="44" rx="6" fill="#d4efdf" stroke="#1e8449" stroke-width="2"/>
+  <text x="233" y="82" text-anchor="middle" font-size="13" font-weight="700" fill="#1e8449">HEAD</text>
+
+  <rect x="290" y="55" width="70" height="44" rx="6" fill="#fff" stroke="#2c2c2c" stroke-width="2"/>
+  <text x="325" y="82" text-anchor="middle" font-size="14" font-weight="700">D</text>
+
+  <rect x="384" y="55" width="70" height="44" rx="6" fill="#fff" stroke="#2c2c2c" stroke-width="2"/>
+  <text x="419" y="82" text-anchor="middle" font-size="14" font-weight="700">C</text>
+
+  <rect x="478" y="55" width="70" height="44" rx="6" fill="#fff3a8" stroke="#ca6f1e" stroke-width="2"/>
+  <text x="513" y="82" text-anchor="middle" font-size="14" font-weight="700" fill="#ca6f1e">A</text>
+
+  <rect x="572" y="55" width="70" height="44" rx="6" fill="#fdecea" stroke="#c0392b" stroke-width="2"/>
+  <text x="607" y="82" text-anchor="middle" font-size="14" font-weight="700" fill="#c0392b">B</text>
+
+  <rect x="666" y="55" width="66" height="44" rx="6" fill="#fdecea" stroke="#c0392b" stroke-width="2"/>
+  <text x="699" y="82" text-anchor="middle" font-size="13" font-weight="700" fill="#c0392b">TAIL</text>
+
+  <text x="278" y="82" text-anchor="middle" font-size="14">⇄</text>
+  <text x="372" y="82" text-anchor="middle" font-size="14">⇄</text>
+  <text x="466" y="82" text-anchor="middle" font-size="14">⇄</text>
+  <text x="560" y="82" text-anchor="middle" font-size="14">⇄</text>
+  <text x="654" y="82" text-anchor="middle" font-size="14">⇄</text>
+
+  <!-- 讀取 A 移到頭部 -->
+  <path d="M 138 160 C 175 160, 480 140, 513 105" fill="none" stroke="#ca6f1e" stroke-width="2" stroke-dasharray="5,4"/>
+  <path d="M 513 55 C 513 15, 290 15, 290 50" fill="none" stroke="#c0392b" stroke-width="2.2" marker-end="url(#arrowR)"/>
+  <text x="400" y="25" text-anchor="middle" font-size="12" font-weight="700" fill="#c0392b">get("A")：抽出 A 接到 HEAD 後面（只需改指標）</text>
+
+  <rect x="200" y="160" width="532" height="75" rx="8" fill="#fffaf0" stroke="#cfc5a8" stroke-width="1.5"/>
+  <text x="216" y="185" font-size="13" font-weight="700" fill="#2c2c2c">為什麼要用「雙向」串列，不用單向串列或陣列？</text>
+  <text x="216" y="207" font-size="12.5" fill="#6b6457">• 雙向：已知節點 A 的指標，直接拿 A.prev 與 A.next 就能把自己抽出，改 6 個指標即 O(1)。</text>
+  <text x="216" y="226" font-size="12.5" fill="#6b6457">• 單向：找不到前一個節點，得從頭遍歷 O(n)；陣列：把中間元素搬到頭也要整排移動 O(n)。</text>
+
+  <defs>
+    <marker id="arrowR" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#c0392b"/></marker>
+  </defs>
+</svg>
+<figcaption>圖 2：本地 LRU 架構（HashMap + 雙向鏈結串列）</figcaption>
+</figure>
+
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>操作</th>
+  <th>做法</th>
+  <th>時間複雜度</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><strong>讀取 <code>get(k)</code></strong></td>
+  <td>用雜湊表找到節點，將它從原位置抽出、接到頭部</td>
+  <td><code>O(1)</code></td>
+</tr>
+<tr>
+  <td><strong>寫入 <code>put(k, v)</code></strong></td>
+  <td>若 key 已存在：更新值並移到頭部；若不存在：建新節點放到頭部並寫入雜湊表</td>
+  <td><code>O(1)</code></td>
+</tr>
+<tr>
+  <td><strong>空間滿了</strong></td>
+  <td>移除尾端（<code>TAIL</code> 前一個）節點，並從雜湊表刪除該 key</td>
+  <td><code>O(1)</code></td>
+</tr>
+</tbody>
+</table></div>
+
+<p>重點提醒：<strong>LRU 不記次數</strong>。就算 <code>B</code> 連續被讀了 100 次，只要接下來 <code>C</code>、<code>D</code> 各被讀 1 次，<code>B</code> 就會往後退；誰「最後被讀」，誰就在頭部。</p>
+
+<h3 id="s-6">LFU：雜湊表 + 依次數分組的串列</h3>
+<p>LFU 既要按「次數」排序，同次數又要按「時間」排序，如果用最小堆積（Min-Heap）雖然簡單，但調整位置需要 <code>O(log n)</code>。要做到全部操作 <strong>O(1)</strong>，標準做法是「兩張雜湊表 + <code>minFreq</code>」：</p>
+<ul>
+  <li><strong>雜湊表 1（<code>keyMap</code>）</strong>：<code>key → 節點</code>（節點內存 <code>key</code>、<code>val</code>、<code>freq</code>）。</li>
+  <li><strong>雜湊表 2（<code>freqMap</code>）</strong>：<code>次數 → 一條雙向串列</code>（同次數的節點放同一條，串列內依時間排序，頭最新、尾最舊）。</li>
+  <li><strong><code>minFreq</code> 變數</strong>：記錄目前所有資料中最小的次數，滿了直接去這條串列踢尾端。</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 280" xmlns="http://www.w3.org/2000/svg">
+  <text x="20" y="28" font-size="14.5" font-weight="700" fill="#2471a3">keyMap (key → Node)</text>
+  <rect x="20" y="42" width="165" height="190" rx="6" fill="#fff" stroke="#2471a3" stroke-width="2"/>
+  <text x="35" y="72" font-size="13" font-family="monospace">A → (val, freq=10000)</text>
+  <text x="35" y="106" font-size="13" font-family="monospace">B → (val, freq=1)</text>
+  <text x="35" y="140" font-size="13" font-family="monospace">C → (val, freq=1)</text>
+  <text x="35" y="174" font-size="13" font-family="monospace">D → (val, freq=1)</text>
+
+  <text x="235" y="28" font-size="14.5" font-weight="700" fill="#1e8449">freqMap (次數 → 雙向串列)</text>
+  <rect x="235" y="42" width="505" height="190" rx="6" fill="#fff" stroke="#1e8449" stroke-width="2"/>
+
+  <!-- freq 1 -->
+  <rect x="252" y="60" width="90" height="36" rx="6" fill="#fff3a8" stroke="#ca6f1e" stroke-width="2"/>
+  <text x="297" y="83" text-anchor="middle" font-size="13" font-weight="700">freq = 1</text>
+  <text x="360" y="83" font-size="14">→</text>
+  <rect x="380" y="60" width="56" height="36" rx="6" fill="#d4efdf" stroke="#1e8449"/>
+  <text x="408" y="83" text-anchor="middle" font-size="13" font-weight="700">D(新)</text>
+  <text x="448" y="83" font-size="14">⇄</text>
+  <rect x="462" y="60" width="56" height="36" rx="6" fill="#eef6fc" stroke="#2471a3"/>
+  <text x="490" y="83" text-anchor="middle" font-size="13" font-weight="700">C</text>
+  <text x="530" y="83" font-size="14">⇄</text>
+  <rect x="544" y="60" width="56" height="36" rx="6" fill="#fdecea" stroke="#c0392b" stroke-width="2"/>
+  <text x="572" y="83" text-anchor="middle" font-size="13" font-weight="700" fill="#c0392b">B(舊)</text>
+  <text x="615" y="83" font-size="12" fill="#c0392b" font-weight="700">← 滿了踢 B</text>
+
+  <!-- freq 2 -->
+  <rect x="252" y="116" width="90" height="36" rx="6" fill="#f3ede0" stroke="#6b6457"/>
+  <text x="297" y="139" text-anchor="middle" font-size="13">freq = 2</text>
+  <text x="360" y="139" font-size="14">→</text>
+  <text x="385" y="139" font-size="12.5" fill="#6b6457">（讀一次 D 後，D 搬來這裡；若無節點則不建此串列）</text>
+
+  <!-- freq 10000 -->
+  <rect x="252" y="172" width="90" height="36" rx="6" fill="#eef6fc" stroke="#2471a3"/>
+  <text x="297" y="195" text-anchor="middle" font-size="13" font-weight="700">freq = 10000</text>
+  <text x="360" y="195" font-size="14">→</text>
+  <rect x="380" y="172" width="56" height="36" rx="6" fill="#eef6fc" stroke="#2471a3"/>
+  <text x="408" y="195" text-anchor="middle" font-size="13" font-weight="700">A</text>
+
+  <rect x="20" y="242" width="720" height="30" rx="6" fill="#fff3a8" stroke="#ca6f1e"/>
+  <text x="380" y="262" text-anchor="middle" font-size="13" font-weight="700" fill="#2c2c2c">minFreq = 1（只需維護一個整數指標；若 freq=1 串列變空，minFreq 就 +1 變成 2）</text>
+</svg>
+<figcaption>圖 3：O(1) 精確 LFU 的雙雜湊表結構</figcaption>
+</figure>
+
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>操作</th>
+  <th>做法</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><strong>讀取 <code>get(k)</code></strong></td>
+  <td>從 <code>freqMap[n]</code> 抽出節點，<code>freq</code> 變 <code>n+1</code>，放到 <code>freqMap[n+1]</code> 頭部；若 <code>freqMap[n]</code> 空了就刪掉，且若 <code>n == minFreq</code> 則 <code>minFreq++</code></td>
+</tr>
+<tr>
+  <td><strong>寫入新資料</strong></td>
+  <td>建節點設 <code>freq = 1</code>，放到 <code>freqMap[1]</code> 頭部，並把 <code>minFreq</code> 設回 <code>1</code></td>
+</tr>
+<tr>
+  <td><strong>空間滿了</strong></td>
+  <td>先去 <code>freqMap[minFreq]</code> 踢掉<strong>尾端最舊</strong>的節點，再把新資料放進 <code>freqMap[1]</code></td>
+</tr>
+</tbody>
+</table></div>
+
+<p>三個細節很容易搞混：</p>
+<ol>
+  <li><strong>不會有空串列</strong>：只有實際存在資料的次數才有串列，所以串列總數等於「不同次數的種類數」，不會因為有個 key 讀到 10000 次就建 10000 條串列。</li>
+  <li><strong>同次數用 LRU 決勝負</strong>：同一條 <code>freqMap[n]</code> 裡頭最新、尾最舊，所以 LFU 其實是「外層比次數、內層比最近使用」。</li>
+  <li><strong><code>minFreq</code> 為什麼在讀到空串列時只要 <code>+1</code>？</strong> 因為被讀的節點次數只會從 <code>minFreq</code> 變成 <code>minFreq + 1</code>，不可能跳級，所以新出現的最小次數一定是 <code>minFreq + 1</code>；而寫入新 key 時一定是 <code>1</code>。</li>
+</ol>
+
+<h3 id="s-7">互動模擬：動手比較 LRU 與 LFU</h3>
+<p>點選下方按鈕，觀察容量為 <strong>3</strong> 時，LRU 與 LFU 在同一串操作下的驅逐差異（也可以直接點「一鍵示範掃描汙染」）：</p>
+
+<div class="sim-box" id="cache-sim">
+  <div class="sim-controls">
+    <button class="sim-btn" onclick="simOp('A')">存取 A</button>
+    <button class="sim-btn" onclick="simOp('B')">存取 B</button>
+    <button class="sim-btn" onclick="simOp('C')">存取 C</button>
+    <button class="sim-btn" onclick="simOp('D')">存取 D</button>
+    <button class="sim-btn" onclick="simOp('E')">存取 E</button>
+    <button class="sim-btn secondary" onclick="simDemo()">一鍵示範掃描汙染</button>
+    <button class="sim-btn secondary" onclick="simReset()">重置</button>
+  </div>
+  <div class="sim-grid">
+    <div class="sim-panel">
+      <h5>LRU（頭最新 → 尾最久）</h5>
+      <div class="sim-slots" id="sim-lru"></div>
+    </div>
+    <div class="sim-panel">
+      <h5>LFU（次數高優先，同次數新在前）</h5>
+      <div class="sim-slots" id="sim-lfu"></div>
+    </div>
+  </div>
+  <div class="sim-log" id="sim-log">尚未操作，請點擊上方按鈕開始。</div>
+</div>
+
+<h3 id="s-8">本地實現的真正問題</h3>
+<p>雖然演算法上改幾個指標只要 <code>O(1)</code>、單次搬動不到幾十奈秒，但真的放進線上高併發服務時，麻煩的不是複雜度，而是這三個硬體與併發問題：</p>
+<ul>
+  <li><strong>讀取變成寫入（搶鎖瓶頸）</strong>：一般 HashMap 的純讀取可以無鎖併發，但 LRU / LFU <strong>每次讀取都要修改鏈結串列指標</strong>，多執行緒下必須加鎖（例如鎖住整條串列），高併發時所有執行緒都在排隊搶同一把鎖。</li>
+  <li><strong>對 CPU 快取不友善（Cache Miss）</strong>：鏈結串列的節點透過 <code>malloc</code> / <code>new</code> 散落在記憶體各處，走訪或跳轉指標時容易發生 CPU L1/L2 Cache Miss。</li>
+  <li><strong>額外記憶體開銷</strong>：在 64 位元系統上，每個節點多了 <code>prev</code> 和 <code>next</code> 兩個指標就是 16 bytes，再加上物件標頭與 HashMap Entry，存小字串時 metadata 可能比資料本體還大。</li>
+</ul>
+
+<h3 id="s-9">各語言現成工具與範例</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>語言</th>
+  <th>工具</th>
+  <th>說明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><strong>Java</strong></td>
+  <td><code>LinkedHashMap(accessOrder=true)</code></td>
+  <td>內建「雜湊表 + 雙向串列」，覆寫 <code>removeEldestEntry</code> 就是精確 LRU（非執行緒安全，需自行加鎖）</td>
+</tr>
+<tr>
+  <td><strong>Java</strong></td>
+  <td><code>Caffeine</code></td>
+  <td>使用 <strong>W-TinyLFU</strong>（結合 LRU 與 LFU 優點）；讀取先寫入 RingBuffer 緩衝區，再非同步批次更新順序，徹底避開讀鎖競爭</td>
+</tr>
+<tr>
+  <td><strong>Go</strong></td>
+  <td><code>ristretto</code></td>
+  <td>同樣是 TinyLFU 系列，透過採樣與非同步緩衝設計支援高併發</td>
+</tr>
+<tr>
+  <td><strong>Python</strong></td>
+  <td><code>functools.lru_cache</code></td>
+  <td>標準庫裝飾器，適合函式結果記憶化（Memoization）</td>
+</tr>
+<tr>
+  <td><strong>Python</strong></td>
+  <td><code>cachetools</code></td>
+  <td>提供 <code>LRUCache</code>、<code>LFUCache</code>、<code>TTLCache</code> 等現成容器</td>
+</tr>
+</tbody>
+</table></div>
+
+<p>Java 用 <code>LinkedHashMap</code> 手刻一個精確 LRU 只需要幾行：</p>
+<pre class="code"><span class="code-lang">Java</span><code>public class SimpleLRUCache&lt;K, V&gt; extends LinkedHashMap&lt;K, V&gt; {
+    private final int capacity;
+
+    public SimpleLRUCache(int capacity) {
+        // 第三個參數 accessOrder = true：每次 get() 也會把該筆移到尾端（最新）
+        super(capacity, 0.75f, true);
+        this.capacity = capacity;
+    }
+
+    @Override
+    protected boolean removeEldestEntry(Map.Entry&lt;K, V&gt; eldest) {
+        return size() &gt; capacity;
+    }
+}</code></pre>
+
+<h2 id="s-10">三、Redis 實現（近似版）</h2>
+<h3 id="s-11">為什麼 Redis 不用雙向鏈結串列？</h3>
+<p>Redis 單機常存放幾千萬個 key。如果學本地快取那樣替每個 key 維護雙向串列：</p>
+<ol>
+  <li><strong>記憶體浪費太大</strong>：一個 key 多兩個指標（<code>prev</code>、<code>next</code>）就是 16 bytes，3,000 萬個 key 光指標就要多吃 <strong>480 MB</strong> 以上。</li>
+  <li><strong>讀取成本變高</strong>：Redis 是單執行緒處理命令，如果每次 <code>GET</code> 都要拆裝全域鏈結串列，會拖慢整體吞吐量。</li>
+</ol>
+<p>因此 Redis 的哲學是：<strong>犧牲一點點驅逐精確度，換取極致的記憶體節省與讀取速度</strong>。在 Redis 的 <code>redisObject</code> 結構中，每個 key 只多一個 <strong>24 bits（3 bytes）</strong> 的欄位 <code>lru</code>，LRU 和 LFU 共用這個欄位。</p>
+
+<h3 id="s-12">Redis 的 LRU：記時間 + 抽樣候選池</h3>
+<p>Redis 不維護全域排序串列，而是把「排序」延後到<strong>真的需要踢人時才局部抽樣</strong>：</p>
+<ol>
+  <li><strong>每次讀取時</strong>：在該 key 的 24 bits 欄位裡，記錄當下的全域時鐘時間（精度約 1 秒，24 bits 大約可表示 194 天，夠用了）。</li>
+  <li><strong>記憶體超過 <code>maxmemory</code> 時</strong>：
+    <ul>
+      <li>隨機抽出幾個 key（由參數 <code>maxmemory-samples</code> 控制，預設 <strong>5</strong>）。</li>
+      <li>把它們放進一個大小為 <strong>16</strong> 的<strong>驅逐候選池（Eviction Pool）</strong>，依閒置時間排序。</li>
+      <li>踢掉池子裡閒置最久的那一個；如果記憶體還是不夠，就重複抽樣直到低於 <code>maxmemory</code>。</li>
+    </ul>
+  </li>
+</ol>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 225" xmlns="http://www.w3.org/2000/svg">
+  <rect x="16" y="20" width="210" height="185" rx="8" fill="#eef6fc" stroke="#2471a3" stroke-width="2"/>
+  <text x="121" y="48" text-anchor="middle" font-size="14.5" font-weight="700" fill="#2471a3">千萬個 Redis Key</text>
+  <text x="121" y="72" text-anchor="middle" font-size="12" fill="#6b6457">（不串聯，各自只記 24 bits 時間）</text>
+  <rect x="34" y="92" width="174" height="26" rx="4" fill="#fff3a8" stroke="#ca6f1e"/>
+  <text x="121" y="110" text-anchor="middle" font-size="12" font-family="monospace">k1 (閒置 120s) ★</text>
+  <rect x="34" y="126" width="174" height="26" rx="4" fill="#fff" stroke="#cfc5a8"/>
+  <text x="121" y="144" text-anchor="middle" font-size="12" font-family="monospace">k2 (閒置 3s)</text>
+  <rect x="34" y="160" width="174" height="26" rx="4" fill="#fff3a8" stroke="#ca6f1e"/>
+  <text x="121" y="178" text-anchor="middle" font-size="12" font-family="monospace">k99 (閒置 850s) ★</text>
+
+  <path d="M 226 112 L 292 112" stroke="#ca6f1e" stroke-width="2.5" marker-end="url(#arrowO2)"/>
+  <text x="259" y="96" text-anchor="middle" font-size="12" font-weight="700" fill="#ca6f1e">隨機抽 5 個</text>
+
+  <rect x="296" y="20" width="245" height="185" rx="8" fill="#fffaf0" stroke="#ca6f1e" stroke-width="2"/>
+  <text x="418" y="48" text-anchor="middle" font-size="14.5" font-weight="700" fill="#ca6f1e">驅逐候選池（固定 16 格）</text>
+  <text x="418" y="70" text-anchor="middle" font-size="12" fill="#6b6457">保留歷次抽樣中最閒置的 Top 16</text>
+  <rect x="316" y="88" width="205" height="28" rx="4" fill="#fdecea" stroke="#c0392b" stroke-width="2"/>
+  <text x="418" y="107" text-anchor="middle" font-size="12.5" font-family="monospace" font-weight="700" fill="#c0392b">1. k99（閒置 850s）</text>
+  <rect x="316" y="124" width="205" height="28" rx="4" fill="#fff" stroke="#cfc5a8"/>
+  <text x="418" y="143" text-anchor="middle" font-size="12.5" font-family="monospace">2. k41（閒置 420s）</text>
+  <rect x="316" y="160" width="205" height="28" rx="4" fill="#fff" stroke="#cfc5a8"/>
+  <text x="418" y="179" text-anchor="middle" font-size="12.5" font-family="monospace">3. k1 （閒置 120s）</text>
+
+  <path d="M 541 102 L 605 102" stroke="#c0392b" stroke-width="2.5" marker-end="url(#arrowR2)"/>
+  <rect x="610" y="76" width="134" height="52" rx="8" fill="#fdecea" stroke="#c0392b" stroke-width="2"/>
+  <text x="677" y="100" text-anchor="middle" font-size="13.5" font-weight="700" fill="#c0392b">踢掉 k99</text>
+  <text x="677" y="118" text-anchor="middle" font-size="11.5" fill="#6b6457">釋放記憶體</text>
+
+  <defs>
+    <marker id="arrowO2" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#ca6f1e"/></marker>
+    <marker id="arrowR2" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#c0392b"/></marker>
+  </defs>
+</svg>
+<figcaption>圖 4：Redis 近似 LRU 的「隨機抽樣 + 候選池」機制</figcaption>
+</figure>
+
+<p>為什麼還要多一個「大小 16 的候選池」？因為如果每次只抽 5 個就直接踢，運氣不好可能抽到 5 個都很新的 key。有候選池之後，上次抽樣沒被踢掉的「次老 key」會留在池子裡跟下一批抽到的 key 比較，讓近似效果大幅提升。根據 Redis 官方測試，當 <code>maxmemory-samples</code> 調到 <strong>10</strong> 時，效果已經非常接近精確 LRU，代價是略微增加 CPU 消耗。</p>
+
+<h3 id="s-13">Redis 的 LFU：對數計數器 + 時間衰減（4.0 之後）</h3>
+<p>Redis 4.0 加入了 LFU，同樣塞在那個 <strong>24 bits</strong> 欄位裡，拆成兩段：</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 120" xmlns="http://www.w3.org/2000/svg">
+  <rect x="30" y="25" width="460" height="56" rx="6" fill="#eef6fc" stroke="#2471a3" stroke-width="2"/>
+  <text x="260" y="50" text-anchor="middle" font-size="15" font-weight="700" fill="#2471a3">16 bits：ldt（上次衰減時間，單位：分鐘）</text>
+  <text x="260" y="70" text-anchor="middle" font-size="12" fill="#6b6457">範圍 0 ~ 65535 分鐘（約 45.5 天循環一次）</text>
+
+  <rect x="490" y="25" width="240" height="56" rx="6" fill="#fff3a8" stroke="#ca6f1e" stroke-width="2"/>
+  <text x="610" y="50" text-anchor="middle" font-size="15" font-weight="700" fill="#ca6f1e">8 bits：logc（對數計數器）</text>
+  <text x="610" y="70" text-anchor="middle" font-size="12" fill="#6b6457">範圍 0 ~ 255（代表熱門等級）</text>
+</svg>
+<figcaption>圖 5：Redis LFU 模式下的 24 bits 欄位切分</figcaption>
+</figure>
+
+<p>只有 8 bits（最大 255），又要解決 LFU「過氣熱門」與「新 key 剛進來就被踢」的問題，Redis 用了三個巧妙設計：</p>
+
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>面臨問題</th>
+  <th>Redis 的解法</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><strong>8 bits 最多 255，不夠數</strong></td>
+  <td><strong>機率遞增（Morris Counter）</strong>：計數越高，下次讀取時 <code>+1</code> 的機率越低。<br>公式：<code>p = 1 / ((counter - 5) × lfu-log-factor + 1)</code>。<br>預設 <code>lfu-log-factor = 10</code> 時，約需 <strong>100 萬次</strong>讀取才會從 5 爬到 255。它記的是「熱門等級」，不是精確次數。</td>
+</tr>
+<tr>
+  <td><strong>新 key 一進來就被踢</strong></td>
+  <td><strong>初始值設為 5</strong>（<code>LFU_INIT_VAL = 5</code>），而不是 0，給剛寫入的新資料一段保護期，有機會累積熱度。</td>
+</tr>
+<tr>
+  <td><strong>過氣的熱門一直佔位</strong></td>
+  <td><strong>時間衰減</strong>：每經過 <code>lfu-decay-time</code>（預設 <strong>1 分鐘</strong>）沒有被存取，計數器就 <code>-1</code>（若超過 2 倍時間沒讀就減更多；在低於 5 之後也會慢慢歸零）。</td>
+</tr>
+</tbody>
+</table></div>
+
+<p><strong>算個實際例子</strong>（預設 <code>lfu-log-factor = 10</code>）：</p>
+<ul>
+  <li>新 key 剛寫入：<code>counter = 5</code>。</li>
+  <li>第一次被讀：<code>p = 1 / ((5 - 5) × 10 + 1) = 100%</code>，必定升到 <code>6</code>。</li>
+  <li>當它已經很熱門（<code>counter = 100</code>）：<code>p = 1 / ((100 - 5) × 10 + 1) = 1 / 951 ≈ 0.1%</code>，平均要再被讀近千次才會變成 <code>101</code>。</li>
+  <li>如果接下來連續 30 分鐘都沒人讀，下一次被掃描或讀取時，衰減機制會把 <code>counter</code> 往下扣 <code>30</code>（變成 <code>70</code>），讓過氣熱門自然退場。</li>
+</ul>
+
+<h3 id="s-14">Redis 驅逐策略設定（maxmemory-policy）</h3>
+<p>Redis 提供了 8 種驅逐策略，可以依業務需求在 <code>redis.conf</code> 或用 <code>CONFIG SET</code> 切換：</p>
+
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>策略名稱</th>
+  <th>挑選範圍</th>
+  <th>驅逐方式</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><code>noeviction</code>（預設）</td>
+  <td>不踢任何 key</td>
+  <td>記憶體滿了直接回報錯誤（寫入失敗），僅允許讀取與刪除</td>
+</tr>
+<tr>
+  <td><code>allkeys-lru</code></td>
+  <td>所有 key</td>
+  <td>近似 LRU（推薦作為純快取時的通用首選）</td>
+</tr>
+<tr>
+  <td><code>volatile-lru</code></td>
+  <td>只從有設 TTL 的 key 中挑選</td>
+  <td>近似 LRU（適合快取與持久化資料混用）</td>
+</tr>
+<tr>
+  <td><code>allkeys-lfu</code></td>
+  <td>所有 key</td>
+  <td>近似 LFU（適合有明顯長尾/固定熱門資料的場景）</td>
+</tr>
+<tr>
+  <td><code>volatile-lfu</code></td>
+  <td>只從有設 TTL 的 key 中挑選</td>
+  <td>近似 LFU</td>
+</tr>
+<tr>
+  <td><code>allkeys-random</code></td>
+  <td>所有 key</td>
+  <td>隨機踢</td>
+</tr>
+<tr>
+  <td><code>volatile-random</code></td>
+  <td>只從有設 TTL 的 key 中挑選</td>
+  <td>隨機踢</td>
+</tr>
+<tr>
+  <td><code>volatile-ttl</code></td>
+  <td>只從有設 TTL 的 key 中挑選</td>
+  <td>踢剩餘存活時間最短（最快過期）的 key</td>
+</tr>
+</tbody>
+</table></div>
+
+<blockquote>
+<p><strong>實務提醒</strong>：拿 Redis 當快取時，記得改掉預設的 <code>noeviction</code>（通常改成 <code>allkeys-lru</code> 或 <code>allkeys-lfu</code>），否則記憶體一滿，所有寫入請求都會直接炸錯。</p>
+</blockquote>
+
+<pre class="code"><span class="code-lang">redis.conf</span><code># 設定 Redis 最大可用記憶體
+maxmemory 2gb
+
+# 選擇驅逐策略（純快取常用 allkeys-lru 或 allkeys-lfu）
+maxmemory-policy allkeys-lfu
+
+# 每次抽樣幾個 key（預設 5，調到 10 更準但稍耗 CPU）
+maxmemory-samples 5
+
+# LFU 專屬調整（預設 factor=10, decay-time=1 分鐘）
+lfu-log-factor 10
+lfu-decay-time 1</code></pre>
+
+<h2 id="s-15">四、總比較與選型建議</h2>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>比較維度</th>
+  <th>本地記憶體（精確版）</th>
+  <th>Redis（近似版）</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><strong>LRU 做法</strong></td>
+  <td>雜湊表 + 雙向鏈結串列</td>
+  <td>24 bits 存存取時間 + 隨機抽樣 + 16 格候選池</td>
+</tr>
+<tr>
+  <td><strong>LFU 做法</strong></td>
+  <td>雙雜湊表 + 依次數分組串列 + <code>minFreq</code></td>
+  <td>8 bits 對數計數器 + 16 bits 時間衰減 + 抽樣</td>
+</tr>
+<tr>
+  <td><strong>精確度</strong></td>
+  <td>100% 精確</td>
+  <td>近似（抽樣越多越準）</td>
+</tr>
+<tr>
+  <td><strong>每個 key 額外記憶體</strong></td>
+  <td>多個指標（16 bytes+）+ 雜湊表 Entry 開銷</td>
+  <td>固定 <strong>24 bits（3 bytes）</strong></td>
+</tr>
+<tr>
+  <td><strong>主要挑戰</strong></td>
+  <td>高併發下「讀取變寫入」造成的搶鎖問題</td>
+  <td>抽樣準確度與 CPU 消耗之間的取捨</td>
+</tr>
+<tr>
+  <td><strong>適用場景</strong></td>
+  <td>資料量不大、單一程序內超低延遲讀取（建議直接用 Caffeine / ristretto）</td>
+  <td>資料量極大、多台微服務共用同一份快取狀態</td>
+</tr>
+</tbody>
+</table></div>
+
+</div>
+<div class="folded-corner"></div>
+</article>
+
+<aside class="toc"><h2>目錄</h2><ul>
+  <li class="lv2"><a href="#s-1">一、基本概念：LRU 與 LFU 差在哪？</a></li>
+  <li class="lv3"><a href="#s-2">具體例子：同一串請求，LRU 與 LFU 踢誰？</a></li>
+  <li class="lv3"><a href="#s-3">驅逐時機與 TTL 的差別</a></li>
+  <li class="lv2"><a href="#s-4">二、本地記憶體實現（精確版）</a></li>
+  <li class="lv3"><a href="#s-5">LRU：雜湊表 + 雙向鏈結串列</a></li>
+  <li class="lv3"><a href="#s-6">LFU：雜湊表 + 依次數分組的串列</a></li>
+  <li class="lv3"><a href="#s-7">互動模擬：動手比較 LRU 與 LFU</a></li>
+  <li class="lv3"><a href="#s-8">本地實現的真正問題</a></li>
+  <li class="lv3"><a href="#s-9">各語言現成工具與範例</a></li>
+  <li class="lv2"><a href="#s-10">三、Redis 實現（近似版）</a></li>
+  <li class="lv3"><a href="#s-11">為什麼 Redis 不用雙向鏈結串列？</a></li>
+  <li class="lv3"><a href="#s-12">Redis 的 LRU：記時間 + 抽樣候選池</a></li>
+  <li class="lv3"><a href="#s-13">Redis 的 LFU：對數計數器 + 時間衰減（4.0+）</a></li>
+  <li class="lv3"><a href="#s-14">Redis 驅逐策略設定（maxmemory-policy）</a></li>
+  <li class="lv2"><a href="#s-15">四、總比較與選型建議</a></li>
+</ul></aside>
+</div>
+</div>
+
+<script>
+(function () {
+  var CAP = 3;
+  var lru = []; // front is most recent
+  var lfu = []; // { key, freq, seq }
+  var seq = 0;
+
+  function render(evictedLru, evictedLfu, msg) {
+    var lruEl = document.getElementById('sim-lru');
+    var lfuEl = document.getElementById('sim-lfu');
+    var logEl = document.getElementById('sim-log');
+    lruEl.innerHTML = lru.length
+      ? lru.map(function (k) { return '<span class="sim-slot">' + k + '</span>'; }).join('')
+      : '<span style="color:var(--ink-soft)">（空）</span>';
+    var sortedLfu = lfu.slice().sort(function (a, b) {
+      return b.freq - a.freq || b.seq - a.seq;
+    });
+    lfuEl.innerHTML = sortedLfu.length
+      ? sortedLfu.map(function (it) { return '<span class="sim-slot">' + it.key + ' (×' + it.freq + ')</span>'; }).join('')
+      : '<span style="color:var(--ink-soft)">（空）</span>';
+    if (msg) logEl.textContent = msg;
+  }
+
+  window.simOp = function (key) {
+    seq++;
+    var evLru = null, evLfu = null;
+    // LRU
+    var idx = lru.indexOf(key);
+    if (idx !== -1) {
+      lru.splice(idx, 1);
+      lru.unshift(key);
+    } else {
+      if (lru.length >= CAP) evLru = lru.pop();
+      lru.unshift(key);
+    }
+    // LFU
+    var found = null;
+    for (var i = 0; i < lfu.length; i++) {
+      if (lfu[i].key === key) { found = lfu[i]; break; }
+    }
+    if (found) {
+      found.freq += 1;
+      found.seq = seq;
+    } else {
+      if (lfu.length >= CAP) {
+        lfu.sort(function (a, b) { return a.freq - b.freq || a.seq - b.seq; });
+        evLfu = lfu.shift().key;
+      }
+      lfu.push({ key: key, freq: 1, seq: seq });
+    }
+    var parts = ['存取 ' + key];
+    if (evLru) parts.push('LRU 踢掉 ' + evLru);
+    if (evLfu) parts.push('LFU 踢掉 ' + evLfu);
+    render(evLru, evLfu, parts.join(' ｜ '));
+  };
+
+  window.simReset = function () {
+    lru = []; lfu = []; seq = 0;
+    render(null, null, '已重置，請點擊上方按鈕開始。');
+  };
+
+  window.simDemo = function () {
+    window.simReset();
+    var ops = ['A','B','C','A','A','A','A','A','B','C','D','E'];
+    ops.forEach(function (k) { window.simOp(k); });
+    document.getElementById('sim-log').textContent =
+      '示範序列 [A,B,C, A×5, B, C, D, E] 完成：LRU 把熱鍵 A 踢掉了，LFU 仍保留 A！';
+  };
+
+  render(null, null, '尚未操作，請點擊上方按鈕開始。');
+})();
+</script>
+</body>
+</html>
