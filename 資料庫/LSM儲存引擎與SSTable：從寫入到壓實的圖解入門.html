@@ -1,0 +1,1170 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<script data-wiki-auth>(function(){var ok=false;try{ok=sessionStorage.getItem('wiki-auth')==='590c783dce35634a13f99f7b25482678536c9a39cf153f1bb83554aa0362e5d1'}catch(e){}if(!ok){document.documentElement.className+=' locked';document.documentElement.style.display='none';location.replace('../index.html?next='+encodeURIComponent(location.href));}})();</script>
+<title>LSM 儲存引擎與 SSTable：從寫入到壓實的圖解入門｜我的筆記 Wiki</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Kalam:wght@400;700&family=Patrick+Hand&family=LXGW+WenKai+TC:wght@400;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="../assets/code.css">
+<link rel="stylesheet" href="../assets/style.css">
+<style>
+  .sim-box {
+    background: var(--card);
+    border: 1.5px solid #d9cfb4;
+    border-left: 5px solid var(--ink-purple);
+    border-radius: 4px;
+    padding: 1rem 1.2rem;
+    box-shadow: 2px 3px 6px rgba(0,0,0,0.08);
+  }
+  .sim-controls {
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    margin-bottom: 0.8rem;
+  }
+  .sim-btn {
+    font-family: var(--hand-title); font-size: 1rem;
+    padding: 4px 12px; cursor: pointer;
+    background: var(--highlight-yellow); color: var(--ink-black);
+    border: 1.5px solid var(--ink-black);
+    border-radius: 12px 4px 10px 4px;
+    transition: background 0.15s ease;
+  }
+  .sim-btn:hover:not(:disabled) { background: var(--highlight-orange); }
+  .sim-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .sim-btn.secondary { background: #f3ede0; }
+  .sim-btn.query { background: #eef6fc; border-color: var(--ink-blue); color: var(--ink-blue); }
+  .sim-btn.query:hover { background: #d6eaf8; }
+  .sim-step-badge {
+    display: inline-block;
+    font-family: var(--hand-title); font-size: 1.05rem;
+    background: var(--ink-purple); color: #fff;
+    padding: 1px 10px; border-radius: 12px;
+    margin-right: 8px;
+  }
+  .sim-caption {
+    background: #fff9db;
+    border: 1.5px dashed #ca6f1e;
+    border-radius: 6px;
+    padding: 0.65rem 0.9rem;
+    margin-bottom: 0.9rem;
+    font-size: 0.95rem;
+  }
+  .sim-zones {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 12px;
+  }
+  .sim-zone {
+    background: #fffaf0;
+    border: 1.5px solid #d9cfb4;
+    border-radius: 6px;
+    padding: 0.75rem 0.9rem;
+  }
+  .sim-zone.mem { border-top: 4px solid var(--ink-blue); }
+  .sim-zone.disk { border-top: 4px solid var(--ink-green); }
+  .sim-zone h5 {
+    margin: 0 0 0.55rem;
+    font-family: var(--hand-title); font-size: 1.15rem;
+    color: var(--ink-black);
+  }
+  .sim-sub {
+    margin-bottom: 0.6rem;
+    padding: 0.45rem 0.65rem;
+    background: #fff;
+    border: 1.5px dashed #cfc5a8;
+    border-radius: 4px;
+    transition: all 0.2s ease;
+  }
+  .sim-sub:last-child { margin-bottom: 0; }
+  .sim-sub.hit { border-color: var(--ink-green); border-style: solid; background: #eafaf1; }
+  .sim-sub.skip { border-color: var(--ink-orange); border-style: dashed; background: #fef5e7; }
+  .sim-sub.crash { border-color: var(--ink-red); border-style: solid; background: #fdecea; }
+  .sim-label {
+    font-size: 0.82rem; font-weight: 700; color: var(--ink-soft);
+    margin-bottom: 4px; display: flex; justify-content: space-between;
+  }
+  .sim-chips { display: flex; flex-wrap: wrap; gap: 6px; min-height: 28px; align-items: center; }
+  .sim-chip {
+    font-family: var(--mono); font-size: 0.82rem;
+    padding: 2px 8px; border-radius: 5px;
+    border: 1.5px solid var(--ink-blue); background: #eef6fc; color: var(--ink-black);
+  }
+  .sim-chip.tomb { border-color: var(--ink-red); background: #fdecea; color: var(--ink-red); font-weight: 700; }
+  .sim-chip.new { border-color: var(--ink-green); background: #d4efdf; color: #145a32; font-weight: 700; }
+  .sim-chip.wal { border-color: var(--ink-orange); background: #fdf2e9; color: #935116; }
+  .sim-chip.meta { border-color: var(--ink-purple); background: #f5eef8; color: #6c3483; }
+  .sim-empty { font-size: 0.82rem; color: var(--ink-soft); font-style: italic; }
+  .sim-query-bar {
+    margin-top: 0.85rem;
+    padding-top: 0.75rem;
+    border-top: 1.5px dashed #d9cfb4;
+  }
+  .sim-query-log {
+    margin-top: 0.5rem;
+    font-family: var(--mono); font-size: 0.85rem;
+    background: #f8f5ec; padding: 0.55rem 0.8rem; border-radius: 4px;
+    color: var(--ink-black); line-height: 1.6;
+  }
+  .callout-tip {
+    background: #eef6fc;
+    border-left: 5px solid var(--ink-blue);
+    border-radius: 0 10px 10px 0;
+    padding: 0.75em 1.1em;
+  }
+  .callout-warn {
+    background: #fef5e7;
+    border-left: 5px solid var(--ink-orange);
+    border-radius: 0 10px 10px 0;
+    padding: 0.75em 1.1em;
+  }
+</style>
+</head>
+<body class="page-note">
+<div class="desk">
+<nav class="crumbs"><a href="../index.html">&larr; 筆記本首頁</a><span>/</span><a href="../index.html#cat-%E8%B3%87%E6%96%99%E5%BA%AB">資料庫</a></nav>
+<div class="layout">
+<article class="notebook">
+<div class="spiral"></div><div class="tape left"></div><div class="tape right"></div>
+<header class="note-head">
+  <a class="cat-tag" href="../index.html#cat-%E8%B3%87%E6%96%99%E5%BA%AB">資料庫</a><br>
+  <h1 class="title">LSM 儲存引擎與 SSTable：從寫入到壓實的圖解入門</h1>
+  <p class="meta"><span>分類：資料庫 / 儲存引擎</span><span>更新：2026-12-23</span></p>
+</header>
+
+<details class="toc-inline"><summary>目錄</summary><ul>
+  <li class="lv2"><a href="#s-1">一、先看全景：SSTable 與 LSM 儲存引擎的關係</a></li>
+  <li class="lv3"><a href="#s-2">核心組件一張表看懂</a></li>
+  <li class="lv2"><a href="#s-3">二、認識 SSTable：有序、不可變的磁碟檔案</a></li>
+  <li class="lv3"><a href="#s-4">動作 1：產生（排好序一次寫出 + 稀疏索引）</a></li>
+  <li class="lv3"><a href="#s-5">動作 2：查詢（先找區塊，再找 key）</a></li>
+  <li class="lv3"><a href="#s-6">動作 3：合併（雙指標一路往前掃）</a></li>
+  <li class="lv3"><a href="#s-7">三個動作的時間複雜度</a></li>
+  <li class="lv2"><a href="#s-8">三、一個小例子，走完 LSM 六大階段</a></li>
+  <li class="lv3"><a href="#s-9">階段 1～3：寫入、刷盤、更新與刪除（墓碑）</a></li>
+  <li class="lv3"><a href="#s-10">階段 4：讀取（由新到舊，找到就停）</a></li>
+  <li class="lv3"><a href="#s-11">階段 5：合併（L0 → L1 壓實與清墓碑）</a></li>
+  <li class="lv3"><a href="#s-12">階段 6：當機恢復（Manifest + 重放 WAL）</a></li>
+  <li class="lv3"><a href="#s-13">互動教室：一步步親手操作 LSM 引擎</a></li>
+  <li class="lv2"><a href="#s-14">四、這套流程有哪些正式名稱？</a></li>
+  <li class="lv2"><a href="#s-15">五、一句話總結</a></li>
+</ul></details>
+
+<div class="content">
+<blockquote>
+<p><strong>核心直覺：</strong>LSM 儲存引擎（LevelDB、RocksDB 的心臟）之所以寫入極快，是因為它在前景只做「<strong>追加寫日誌（WAL）+ 寫進記憶體（memtable）</strong>」，完全不原地修改磁碟上的舊資料。整理、去重、清除刪除紀錄的工作，全部交給背景的「<strong>刷盤（Flush）</strong>」與「<strong>壓實（Compaction）</strong>」。而磁碟上負責儲存的有序檔案，就是 <strong>SSTable</strong>。</p>
+</blockquote>
+
+<h2 id="s-1">一、先看全景：SSTable 與 LSM 儲存引擎的關係</h2>
+<p>很多人第一次學這塊，容易把 <strong>SSTable</strong>、<strong>LSM Tree</strong>、<strong>L0 / L1 / L2</strong> 混在一起。其實它們的包含關係非常簡單：<strong>SSTable 是 LSM 儲存引擎裡「負責磁碟儲存」的那一環</strong>。</p>
+
+<pre class="code"><span class="code-lang">text</span><code>LSM 儲存引擎
+├─ WAL           磁碟追加日誌，防止當機遺失資料
+├─ memtable      記憶體中接收寫入，隨時保持有序
+├─ SSTable       磁碟上的有序檔案（L0、L1、L2… 全都是 SSTable）
+└─ Compaction    背景合併 SSTable，去掉舊值與墓碑</code></pre>
+
+<ul>
+  <li><strong>L0、L1、L2 不是別的資料結構</strong>，它們全都是 SSTable，只是按照新舊與大小分層編號。</li>
+  <li><strong>SSTable 也能單獨使用</strong>：它本質上就是一種「排好序、寫完就不再修改」的檔案格式。例如離線一次產生一批 SSTable 拿來查詢或批次匯入資料庫，這時就不需要 memtable 或 WAL。</li>
+  <li>反過來，LSM 儲存引擎的磁碟部分，通常就是用 SSTable 或類似的有序檔案來實作。</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 335" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="LSM 儲存引擎全景架構圖：寫入先經 WAL 與 memtable，滿後轉為 immutable memtable 並刷盤成 L0 SSTable，再透過背景壓實進入 L1、L2，由 Manifest 紀錄檔案清單">
+  <defs>
+    <marker id="a1-blue" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#2471a3"/></marker>
+    <marker id="a1-green" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#1e8449"/></marker>
+    <marker id="a1-orange" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#ca6f1e"/></marker>
+    <marker id="a1-purple" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#8e44ad"/></marker>
+  </defs>
+
+  <!-- 寫入入口 -->
+  <rect x="18" y="34" width="96" height="44" rx="8" fill="#fff3a8" stroke="#ca6f1e" stroke-width="2"/>
+  <text x="66" y="54" text-anchor="middle" font-size="13" font-weight="700" fill="#2c2c2c">寫入請求</text>
+  <text x="66" y="70" text-anchor="middle" font-size="11" fill="#6b6457">Put / Delete</text>
+
+  <!-- 記憶體區 -->
+  <rect x="150" y="14" width="590" height="106" rx="10" fill="#eef6fc" stroke="#2471a3" stroke-width="2" stroke-dasharray="6,4"/>
+  <text x="166" y="34" font-size="13" font-weight="700" fill="#2471a3">記憶體（Memory）— 前景快速寫入</text>
+
+  <rect x="182" y="48" width="180" height="54" rx="7" fill="#fff" stroke="#2471a3" stroke-width="2"/>
+  <text x="272" y="71" text-anchor="middle" font-size="14" font-weight="700" fill="#2471a3">memtable</text>
+  <text x="272" y="90" text-anchor="middle" font-size="11.5" fill="#6b6457">可讀可寫、保持有序（跳表）</text>
+
+  <rect x="448" y="48" width="210" height="54" rx="7" fill="#fffdf5" stroke="#8e44ad" stroke-width="2"/>
+  <text x="553" y="71" text-anchor="middle" font-size="14" font-weight="700" fill="#8e44ad">immutable memtable</text>
+  <text x="553" y="90" text-anchor="middle" font-size="11.5" fill="#6b6457">已滿唯讀、等待背景刷盤</text>
+
+  <path d="M 362 75 L 440 75" stroke="#8e44ad" stroke-width="2" marker-end="url(#a1-purple)"/>
+  <text x="401" y="68" text-anchor="middle" font-size="11.5" font-weight="700" fill="#8e44ad">滿了切換</text>
+
+  <!-- 磁碟區 -->
+  <rect x="18" y="148" width="722" height="174" rx="10" fill="#eafaf1" stroke="#1e8449" stroke-width="2"/>
+  <text x="34" y="170" font-size="13" font-weight="700" fill="#1e8449">磁碟（Disk）— 持久化與背景整理</text>
+
+  <!-- WAL -->
+  <rect x="34" y="188" width="136" height="62" rx="7" fill="#fdf2e9" stroke="#ca6f1e" stroke-width="2"/>
+  <text x="102" y="213" text-anchor="middle" font-size="14" font-weight="700" fill="#ca6f1e">WAL</text>
+  <text x="102" y="232" text-anchor="middle" font-size="11.5" fill="#6b6457">順序追加日誌</text>
+  <text x="102" y="245" text-anchor="middle" font-size="10.5" fill="#6b6457">當機重放用</text>
+
+  <!-- Manifest -->
+  <rect x="34" y="262" width="136" height="46" rx="7" fill="#f5eef8" stroke="#8e44ad" stroke-width="2"/>
+  <text x="102" y="282" text-anchor="middle" font-size="13" font-weight="700" fill="#8e44ad">Manifest</text>
+  <text x="102" y="299" text-anchor="middle" font-size="11" fill="#6b6457">紀錄各層 SSTable 清單</text>
+
+  <!-- SSTable 分層區 -->
+  <rect x="196" y="182" width="528" height="126" rx="8" fill="#fff" stroke="#1e8449" stroke-width="1.5"/>
+  <text x="210" y="200" font-size="12" font-weight="700" fill="#1e8449">SSTable 分層（每個檔案皆有序、不可變，附稀疏索引 + 布隆過濾器）</text>
+
+  <!-- L0 -->
+  <rect x="214" y="212" width="128" height="82" rx="6" fill="#fff9db" stroke="#ca6f1e" stroke-width="2"/>
+  <text x="278" y="231" text-anchor="middle" font-size="13.5" font-weight="700" fill="#ca6f1e">L0 層</text>
+  <rect x="226" y="240" width="104" height="18" rx="3" fill="#fff" stroke="#ca6f1e"/>
+  <text x="278" y="253" text-anchor="middle" font-size="11" font-family="monospace">SST-2 (新)</text>
+  <rect x="226" y="263" width="104" height="18" rx="3" fill="#fff" stroke="#ca6f1e"/>
+  <text x="278" y="276" text-anchor="middle" font-size="11" font-family="monospace">SST-1 (舊)</text>
+  <text x="278" y="290" text-anchor="middle" font-size="10" fill="#c0392b">範圍可重疊</text>
+
+  <!-- L1 -->
+  <rect x="384" y="212" width="146" height="82" rx="6" fill="#eef6fc" stroke="#2471a3" stroke-width="2"/>
+  <text x="457" y="231" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2471a3">L1 層</text>
+  <rect x="394" y="242" width="58" height="24" rx="3" fill="#fff" stroke="#2471a3"/>
+  <text x="423" y="258" text-anchor="middle" font-size="10.5" font-family="monospace">a ~ f</text>
+  <rect x="462" y="242" width="58" height="24" rx="3" fill="#fff" stroke="#2471a3"/>
+  <text x="491" y="258" text-anchor="middle" font-size="10.5" font-family="monospace">g ~ m</text>
+  <text x="457" y="284" text-anchor="middle" font-size="10.5" fill="#1e8449">同層 key 範圍不重疊</text>
+
+  <!-- L2 -->
+  <rect x="572" y="212" width="136" height="82" rx="6" fill="#eafaf1" stroke="#1e8449" stroke-width="2"/>
+  <text x="640" y="231" text-anchor="middle" font-size="13.5" font-weight="700" fill="#1e8449">L2 → L3 …</text>
+  <rect x="582" y="242" width="36" height="24" rx="3" fill="#fff" stroke="#1e8449"/>
+  <text x="600" y="258" text-anchor="middle" font-size="10" font-family="monospace">a~d</text>
+  <rect x="622" y="242" width="36" height="24" rx="3" fill="#fff" stroke="#1e8449"/>
+  <text x="640" y="258" text-anchor="middle" font-size="10" font-family="monospace">e~k</text>
+  <rect x="662" y="242" width="36" height="24" rx="3" fill="#fff" stroke="#1e8449"/>
+  <text x="680" y="258" text-anchor="middle" font-size="10" font-family="monospace">l~z</text>
+  <text x="640" y="284" text-anchor="middle" font-size="10.5" fill="#1e8449">容量逐層放大（如 10x）</text>
+
+  <!-- 箭頭：寫入 → WAL & memtable -->
+  <path d="M 66 78 L 66 180" stroke="#ca6f1e" stroke-width="2.2" marker-end="url(#a1-orange)"/>
+  <text x="72" y="136" font-size="11.5" font-weight="700" fill="#ca6f1e">① 先寫 WAL</text>
+
+  <path d="M 114 56 L 174 56" stroke="#2471a3" stroke-width="2.2" marker-end="url(#a1-blue)"/>
+  <text x="144" y="48" text-anchor="middle" font-size="11.5" font-weight="700" fill="#2471a3">② 再寫</text>
+
+  <!-- 箭頭：immutable → L0 刷盤 -->
+  <path d="M 553 102 L 553 132 L 278 132 L 278 204" fill="none" stroke="#1e8449" stroke-width="2.2" marker-end="url(#a1-green)"/>
+  <rect x="355" y="122" width="128" height="20" rx="4" fill="#eafaf1"/>
+  <text x="419" y="136" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1e8449">③ 背景刷盤 (Flush)</text>
+
+  <!-- 箭頭：L0 → L1 → L2 合併 -->
+  <path d="M 342 253 L 376 253" stroke="#1e8449" stroke-width="2.2" marker-end="url(#a1-green)"/>
+  <text x="359" y="245" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e8449">合併</text>
+
+  <path d="M 530 253 L 564 253" stroke="#1e8449" stroke-width="2.2" marker-end="url(#a1-green)"/>
+  <text x="547" y="245" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e8449">合併</text>
+</svg>
+<figcaption>圖 1：LSM 儲存引擎全景架構圖（寫入走 WAL + memtable，背景靠刷盤與合併整理各層 SSTable）</figcaption>
+</figure>
+
+<h3 id="s-2">核心組件一張表看懂</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>組件</th>
+  <th>所在位置</th>
+  <th>白話用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><strong>WAL</strong></td>
+  <td>磁碟</td>
+  <td>Write-Ahead Log（預寫日誌），當機後用來重放還原 memtable</td>
+</tr>
+<tr>
+  <td><strong>memtable</strong></td>
+  <td>記憶體</td>
+  <td>接收所有新寫入，隨時保持按 key 排序（實作常用跳表 Skip List）</td>
+</tr>
+<tr>
+  <td><strong>immutable memtable</strong></td>
+  <td>記憶體</td>
+  <td>已經寫滿、等待刷盤的 memtable；只能讀不能寫</td>
+</tr>
+<tr>
+  <td><strong>L0</strong></td>
+  <td>磁碟</td>
+  <td>剛刷下來的 SSTable；檔案之間 key 範圍<strong>可以重疊</strong></td>
+</tr>
+<tr>
+  <td><strong>L1 以下（L1、L2…）</strong></td>
+  <td>磁碟</td>
+  <td>合併後的 SSTable；同層檔案的 key 範圍<strong>互不重疊</strong></td>
+</tr>
+<tr>
+  <td><strong>布隆過濾器（Bloom Filter）</strong></td>
+  <td>每個 SSTable 附一個</td>
+  <td>極快判斷「這個檔案<strong>一定沒有</strong>這個 key」，省去無謂的讀磁碟</td>
+</tr>
+<tr>
+  <td><strong>Manifest</strong></td>
+  <td>磁碟</td>
+  <td>總帳本：記錄目前有哪些有效的 SSTable、分別在哪一層</td>
+</tr>
+</tbody>
+</table></div>
+
+<h2 id="s-3">二、認識 SSTable：有序、不可變的磁碟檔案</h2>
+<p><strong>SSTable（Sorted String Table）</strong>本質上就是一種檔案格式，只有兩條鐵律：</p>
+<ol>
+  <li><strong>按 key 排好序</strong>。</li>
+  <li><strong>寫完就不再修改</strong>（不可變，Immutable）。</li>
+</ol>
+<p>所謂的「SSTable 演算法」，其實就是圍繞這兩條鐵律展開的三個動作：<strong>產生、查詢、合併</strong>。</p>
+
+<h3 id="s-4">動作 1：產生（排好序一次寫出 + 稀疏索引）</h3>
+<p>資料先放在記憶體的 <code>memtable</code>，它隨時保持有序。一旦滿了，就從頭到尾一口氣順序寫進磁碟檔案：</p>
+
+<pre class="code"><span class="code-lang">text</span><code>寫入順序：cherry=3, apple=1, banana=2
+檔案內容：apple=1 | banana=2 | cherry=3   （依 key 排好序一次寫出）</code></pre>
+
+<p>寫檔的時候，每隔一段固定大小（例如每 <strong>4KB</strong> 稱為一個 <strong>block</strong>），記下「這一塊的第一個 key」和「它在檔案裡的位置」。這份薄薄的目錄，就是<strong>稀疏索引（Sparse Index）</strong>：</p>
+
+<pre class="code"><span class="code-lang">text</span><code>稀疏索引（常駐記憶體，非常省空間）：
+apple  → 位置 0
+grape  → 位置 4096
+mango  → 位置 8192</code></pre>
+
+<h3 id="s-5">動作 2：查詢（先找區塊，再找 key）</h3>
+<p>假設我們要在這個 SSTable 裡查詢 <code>kiwi</code>：</p>
+<ol>
+  <li><strong>在稀疏索引做二分搜尋</strong>：發現 <code>grape ≤ kiwi &lt; mango</code>，所以 <code>kiwi</code> 如果存在，<strong>只可能</strong>在 <code>grape</code> 那一塊（位置 4096）。</li>
+  <li><strong>只讀那 4KB 的資料塊</strong>：從磁碟把那一塊讀進記憶體，在裡面線性掃描（或二分）找 <code>kiwi</code>。</li>
+  <li><strong>沒找到就是沒有</strong>：因為整份檔案已排好序，這塊裡沒有，就代表整個檔案確定沒有它。</li>
+</ol>
+
+<div class="callout-tip">
+  <strong>為什麼稀疏索引比雜湊索引省記憶體？</strong><br>
+  雜湊索引必須把「每一個 key」都記在記憶體裡；而 SSTable 因為檔案內容本身已經排好序，索引只需要「每隔幾 KB 記一筆」，體積小上數百倍，整份索引輕鬆放進記憶體！
+</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 285" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="SSTable 稀疏索引與查詢圖解：查詢 kiwi 時，先在記憶體的稀疏索引二分搜尋鎖定 grape 區塊（位置 4096），再只讀取磁碟中那 4KB 資料塊">
+  <defs>
+    <marker id="a2-red" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#c0392b"/></marker>
+    <marker id="a2-blue" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#2471a3"/></marker>
+  </defs>
+
+  <!-- 查詢條件 -->
+  <rect x="20" y="14" width="210" height="38" rx="8" fill="#fff3a8" stroke="#ca6f1e" stroke-width="2"/>
+  <text x="125" y="38" text-anchor="middle" font-size="14" font-weight="700" fill="#2c2c2c">查詢目標：kiwi</text>
+
+  <!-- 左邊：稀疏索引（記憶體） -->
+  <rect x="20" y="74" width="235" height="192" rx="8" fill="#eef6fc" stroke="#2471a3" stroke-width="2"/>
+  <text x="137" y="98" text-anchor="middle" font-size="14" font-weight="700" fill="#2471a3">稀疏索引（常駐記憶體）</text>
+  <text x="137" y="116" text-anchor="middle" font-size="11.5" fill="#6b6457">① 二分搜尋：grape ≤ kiwi &lt; mango</text>
+
+  <rect x="38" y="130" width="198" height="34" rx="5" fill="#fff" stroke="#2471a3"/>
+  <text x="137" y="152" text-anchor="middle" font-size="13" font-family="monospace">apple → 位置 0</text>
+
+  <rect x="38" y="172" width="198" height="36" rx="5" fill="#fdecea" stroke="#c0392b" stroke-width="2.5"/>
+  <text x="137" y="195" text-anchor="middle" font-size="13" font-family="monospace" font-weight="700" fill="#c0392b">grape → 位置 4096</text>
+
+  <rect x="38" y="216" width="198" height="34" rx="5" fill="#fff" stroke="#2471a3"/>
+  <text x="137" y="238" text-anchor="middle" font-size="13" font-family="monospace">mango → 位置 8192</text>
+
+  <path d="M 125 52 L 125 70" stroke="#2471a3" stroke-width="2" marker-end="url(#a2-blue)"/>
+
+  <!-- 右邊：SSTable 磁碟檔案 -->
+  <rect x="325" y="26" width="415" height="240" rx="8" fill="#eafaf1" stroke="#1e8449" stroke-width="2"/>
+  <text x="532" y="50" text-anchor="middle" font-size="14" font-weight="700" fill="#1e8449">SSTable 檔案本體（磁碟上按 key 排好序）</text>
+
+  <!-- Block 0 -->
+  <rect x="345" y="66" width="375" height="46" rx="5" fill="#fff" stroke="#999" stroke-width="1.2"/>
+  <text x="357" y="85" font-size="11.5" font-weight="700" fill="#6b6457">Block 0 (0 ~ 4095) — 不必讀</text>
+  <text x="357" y="103" font-size="12" font-family="monospace" fill="#6b6457">apple=1 | banana=2 | cherry=3 | dog=4 ...</text>
+
+  <!-- Block 1 (目標) -->
+  <rect x="345" y="126" width="375" height="62" rx="5" fill="#fdecea" stroke="#c0392b" stroke-width="2.5"/>
+  <text x="357" y="146" font-size="12" font-weight="700" fill="#c0392b">Block 1 (4096 ~ 8191) — ② 只讀這 4KB 進記憶體！</text>
+  <text x="357" y="166" font-size="12.5" font-family="monospace" fill="#2c2c2c">grape=7 | honey=8 | lemon=12 ...</text>
+  <text x="357" y="182" font-size="11.5" font-weight="700" fill="#c0392b">→ 掃完沒看到 kiwi，直接確定此檔不存在</text>
+
+  <!-- Block 2 -->
+  <rect x="345" y="202" width="375" height="46" rx="5" fill="#fff" stroke="#999" stroke-width="1.2"/>
+  <text x="357" y="221" font-size="11.5" font-weight="700" fill="#6b6457">Block 2 (8192 ~ 12287) — 不必讀</text>
+  <text x="357" y="239" font-size="12" font-family="monospace" fill="#6b6457">mango=13 | orange=15 | peach=16 ...</text>
+
+  <!-- 指向線 -->
+  <path d="M 236 190 C 280 190, 290 157, 337 157" fill="none" stroke="#c0392b" stroke-width="2.5" marker-end="url(#a2-red)"/>
+  <text x="288" y="146" text-anchor="middle" font-size="11.5" font-weight="700" fill="#c0392b">1 次磁碟讀</text>
+</svg>
+<figcaption>圖 2：稀疏索引讓查詢只需要讀目標那一個 4KB 資料塊，不用掃描整份檔案</figcaption>
+</figure>
+
+<h3 id="s-6">動作 3：合併（雙指標一路往前掃）</h3>
+<p>隨著越來越多 SSTable 被寫到磁碟，檔案會越來越多、同一個 key 也可能散落新舊版本。這時需要把多個 SSTable 合併成一份新檔案。因為每個檔案都已經排好序，合併就像經典的 <strong>Merge Sort（歸併）</strong>一樣簡單！</p>
+<p>假設要合併這兩個檔案（<strong>檔案 B 比檔案 A 新</strong>）：</p>
+<pre class="code"><span class="code-lang">text</span><code>舊檔 A：apple=1   | banana=2 | dog=4
+新檔 B：apple=100 | cherry=3</code></pre>
+
+<p>兩個檔案各有一個指標，從開頭往後走，<strong>每次都挑目前最小的 key 寫出；遇到重複的 key，保留最新檔案的值</strong>：</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 270" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="雙指標合併兩個 SSTable 圖解：舊檔 A 與新檔 B 各自從開頭往後掃，同 key apple 取新檔 100，最後依序產出 apple=100, banana=2, cherry=3, dog=4">
+  <defs>
+    <marker id="a3-green" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#1e8449"/></marker>
+    <marker id="a3-red" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#c0392b"/></marker>
+  </defs>
+
+  <!-- 舊檔 A -->
+  <text x="28" y="42" font-size="13.5" font-weight="700" fill="#6b6457">舊檔 A：</text>
+  <rect x="108" y="18" width="118" height="36" rx="5" fill="#fdecea" stroke="#c0392b" stroke-width="1.8" stroke-dasharray="4,3"/>
+  <text x="167" y="41" text-anchor="middle" font-size="13" font-family="monospace" fill="#c0392b" text-decoration="line-through">apple=1</text>
+
+  <rect x="242" y="18" width="118" height="36" rx="5" fill="#eef6fc" stroke="#2471a3" stroke-width="1.8"/>
+  <text x="301" y="41" text-anchor="middle" font-size="13" font-family="monospace">banana=2</text>
+
+  <rect x="376" y="18" width="118" height="36" rx="5" fill="#eef6fc" stroke="#2471a3" stroke-width="1.8"/>
+  <text x="435" y="41" text-anchor="middle" font-size="13" font-family="monospace">dog=4</text>
+
+  <text x="518" y="40" font-size="12" fill="#6b6457">指標 A 一路往右 →</text>
+
+  <!-- 新檔 B -->
+  <text x="28" y="112" font-size="13.5" font-weight="700" fill="#1e8449">新檔 B：</text>
+  <rect x="108" y="88" width="118" height="36" rx="5" fill="#d4efdf" stroke="#1e8449" stroke-width="2.2"/>
+  <text x="167" y="111" text-anchor="middle" font-size="13" font-family="monospace" font-weight="700" fill="#145a32">apple=100</text>
+
+  <rect x="242" y="88" width="118" height="36" rx="5" fill="#d4efdf" stroke="#1e8449" stroke-width="1.8"/>
+  <text x="301" y="111" text-anchor="middle" font-size="13" font-family="monospace">cherry=3</text>
+
+  <text x="382" y="110" font-size="12" fill="#1e8449">指標 B 一路往右 →</text>
+
+  <!-- 衝突標註 -->
+  <path d="M 167 54 L 167 84" stroke="#c0392b" stroke-width="1.8" stroke-dasharray="3,2"/>
+  <rect x="520" y="76" width="222" height="54" rx="6" fill="#fff9db" stroke="#ca6f1e" stroke-width="1.5"/>
+  <text x="631" y="98" text-anchor="middle" font-size="12" font-weight="700" fill="#ca6f1e">同 key 衝突規則</text>
+  <text x="631" y="118" text-anchor="middle" font-size="11.5" fill="#2c2c2c">apple 相同 → 保留新檔 100，丟棄 1</text>
+
+  <!-- 合併結果箭頭 -->
+  <path d="M 301 136 L 301 174" stroke="#1e8449" stroke-width="2.5" marker-end="url(#a3-green)"/>
+  <text x="392" y="160" font-size="12.5" font-weight="700" fill="#1e8449">每次輸出最小的 key，一次順序寫出</text>
+
+  <!-- 輸出新檔 -->
+  <rect x="24" y="184" width="712" height="72" rx="8" fill="#eafaf1" stroke="#1e8449" stroke-width="2"/>
+  <text x="42" y="206" font-size="13" font-weight="700" fill="#1e8449">合併後的新 SSTable：</text>
+
+  <rect x="42" y="214" width="150" height="32" rx="5" fill="#d4efdf" stroke="#1e8449" stroke-width="2"/>
+  <text x="117" y="235" text-anchor="middle" font-size="13" font-family="monospace" font-weight="700">① apple=100</text>
+
+  <rect x="210" y="214" width="150" height="32" rx="5" fill="#fff" stroke="#2471a3" stroke-width="1.8"/>
+  <text x="285" y="235" text-anchor="middle" font-size="13" font-family="monospace">② banana=2</text>
+
+  <rect x="378" y="214" width="150" height="32" rx="5" fill="#fff" stroke="#1e8449" stroke-width="1.8"/>
+  <text x="453" y="235" text-anchor="middle" font-size="13" font-family="monospace">③ cherry=3</text>
+
+  <rect x="546" y="214" width="150" height="32" rx="5" fill="#fff" stroke="#2471a3" stroke-width="1.8"/>
+  <text x="621" y="235" text-anchor="middle" font-size="13" font-family="monospace">④ dog=4</text>
+</svg>
+<figcaption>圖 3：SSTable 合併（Merge）——雙指標從頭掃到尾，遇相同 key 直接取新檔</figcaption>
+</figure>
+
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>步驟</th>
+  <th>A 指向</th>
+  <th>B 指向</th>
+  <th>動作</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td>1</td>
+  <td><code>apple</code></td>
+  <td><code>apple</code></td>
+  <td>key 相同，取新檔 B 的 <code>100</code>，兩邊指標都前進</td>
+</tr>
+<tr>
+  <td>2</td>
+  <td><code>banana</code></td>
+  <td><code>cherry</code></td>
+  <td><code>banana &lt; cherry</code>，寫出 <code>banana=2</code>，A 前進</td>
+</tr>
+<tr>
+  <td>3</td>
+  <td><code>dog</code></td>
+  <td><code>cherry</code></td>
+  <td><code>cherry &lt; dog</code>，寫出 <code>cherry=3</code>，B 前進</td>
+</tr>
+<tr>
+  <td>4</td>
+  <td><code>dog</code></td>
+  <td>（結束）</td>
+  <td>寫出 <code>dog=4</code>，完成！</td>
+</tr>
+</tbody>
+</table></div>
+
+<p>寫成虛擬碼非常乾淨：</p>
+<pre class="code"><span class="code-lang">python</span><code>while 還有檔案沒讀完:
+    k = 所有指標中最小的 key
+    寫出 k，值取自「最新的檔案」
+    所有指向 k 的指標都前進一格</code></pre>
+
+<p>這種寫法有一個極大的優勢：<strong>每個檔案只需從頭讀到尾一次，記憶體裡也只需放各檔案目前讀到的一小塊，所以就算檔案比記憶體大上幾十倍也能順利合併</strong>。</p>
+
+<h3 id="s-7">三個動作的時間複雜度</h3>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>動作</th>
+  <th>時間複雜度</th>
+  <th>補充說明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><strong>產生</strong>（memtable 已排序）</td>
+  <td><code>O(n)</code></td>
+  <td>直接順序掃出寫檔，無需重新排序</td>
+</tr>
+<tr>
+  <td><strong>查一個檔案</strong></td>
+  <td><code>O(log n)</code></td>
+  <td>稀疏索引在記憶體中二分搜尋，通常只需讀 <strong>1 次磁碟</strong></td>
+</tr>
+<tr>
+  <td><strong>合併 k 個檔案、共 n 筆</strong></td>
+  <td><code>O(n log k)</code></td>
+  <td>用最小堆積（Min-Heap）挑 k 個檔案中最小的 key</td>
+</tr>
+</tbody>
+</table></div>
+
+<p>三個動作全部靠同一件事撐起來：<strong>資料有序</strong>。因為有序，查詢才能二分定位，合併才能一路往前掃。</p>
+
+<h2 id="s-8">三、一個小例子，走完 LSM 六大階段</h2>
+<p>現在把所有組件串起來！為了好懂，我們把門檻縮到極小：</p>
+<ul>
+  <li>假設 <code>memtable</code> 放滿 <strong>3 筆</strong>就會觸發刷盤。</li>
+  <li>假設 <code>L0</code> 累積滿 <strong>2 個檔案</strong>就會觸發合併。</li>
+</ul>
+
+<h3 id="s-9">階段 1～3：寫入、刷盤、更新與刪除（墓碑）</h3>
+
+<ol>
+  <li><strong>階段 1 — 寫入</strong>：依序寫入 <code>apple=1</code>、<code>banana=2</code>、<code>cherry=3</code>。每一筆都<strong>先追加到 WAL</strong>（確保落盤不丟資料），<strong>再放進 memtable</strong>，立刻回報客戶端成功。</li>
+  <li><strong>階段 2 — 刷盤（Flush）</strong>：memtable 滿 3 筆了！它立刻轉為唯讀的 <code>immutable memtable</code>，同時開一組<strong>新的 memtable 和 WAL</strong> 繼續接收新寫入，前景完全不卡頓。背景執行緒把舊的那份順序寫成磁碟檔案：
+    <br><code>L0：SST-1 [apple=1, banana=2, cherry=3]</code>
+    <br>接著在 <code>Manifest</code> 登記 <code>SST-1</code>，對應的那份舊 WAL 就可以安全刪除了。
+  </li>
+  <li><strong>階段 3 — 更新和刪除</strong>：接著執行「更新 <code>apple=100</code>」、「刪除 <code>banana</code>」、「新增 <code>dog=4</code>」。
+    <br>記住鐵律：<strong>SST-1 完全不動！</strong>引擎只會把新紀錄寫進新的 memtable（刪除也不是真的擦掉，而是寫一筆叫做<strong>墓碑 / Tombstone</strong> 的特殊紀錄 <code>banana=墓碑</code>）。滿 3 筆後一樣刷盤到 L0：
+    <br><code>L0：SST-2 [apple=100, banana=墓碑, dog=4]</code> ← 較新
+    <br><code>L0：SST-1 [apple=1, banana=2, cherry=3]</code> ← 較舊
+  </li>
+</ol>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 245" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="LSM 階段 1 到 3 演變圖：寫滿 3 筆刷出 SST-1，再寫更新與刪除墓碑刷出 SST-2，L0 同時有新舊兩份檔案">
+  <defs>
+    <marker id="a4-gray" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#6b6457"/></marker>
+  </defs>
+
+  <!-- 步驟 1 -->
+  <rect x="14" y="14" width="222" height="216" rx="8" fill="#eef6fc" stroke="#2471a3" stroke-width="2"/>
+  <text x="125" y="38" text-anchor="middle" font-size="14" font-weight="700" fill="#2471a3">① 寫入 3 筆</text>
+  <rect x="28" y="52" width="194" height="82" rx="6" fill="#fff" stroke="#2471a3"/>
+  <text x="38" y="70" font-size="11.5" font-weight="700" fill="#2471a3">memtable (3/3 滿!)</text>
+  <text x="38" y="90" font-size="12" font-family="monospace">apple=1</text>
+  <text x="38" y="107" font-size="12" font-family="monospace">banana=2</text>
+  <text x="38" y="124" font-size="12" font-family="monospace">cherry=3</text>
+
+  <rect x="28" y="146" width="194" height="44" rx="6" fill="#fdf2e9" stroke="#ca6f1e"/>
+  <text x="38" y="164" font-size="11.5" font-weight="700" fill="#ca6f1e">WAL-1 (磁碟追加)</text>
+  <text x="38" y="182" font-size="11" font-family="monospace">a=1, b=2, c=3</text>
+  <text x="125" y="216" text-anchor="middle" font-size="11.5" fill="#6b6457">前景寫完立刻回傳成功</text>
+
+  <path d="M 236 122 L 260 122" stroke="#6b6457" stroke-width="2.2" marker-end="url(#a4-gray)"/>
+
+  <!-- 步驟 2 -->
+  <rect x="268" y="14" width="222" height="216" rx="8" fill="#eafaf1" stroke="#1e8449" stroke-width="2"/>
+  <text x="379" y="38" text-anchor="middle" font-size="14" font-weight="700" fill="#1e8449">② 刷盤成 SST-1</text>
+  <rect x="282" y="52" width="194" height="46" rx="6" fill="#fff" stroke="#2471a3" stroke-dasharray="4,3"/>
+  <text x="292" y="70" font-size="11.5" font-weight="700" fill="#2471a3">新 memtable (空)</text>
+  <text x="292" y="88" font-size="11" fill="#6b6457">立刻接新寫入，不中斷</text>
+
+  <rect x="282" y="110" width="194" height="74" rx="6" fill="#fff9db" stroke="#ca6f1e" stroke-width="1.8"/>
+  <text x="292" y="129" font-size="11.5" font-weight="700" fill="#ca6f1e">L0：SST-1</text>
+  <text x="292" y="149" font-size="11.5" font-family="monospace">apple=1, banana=2</text>
+  <text x="292" y="167" font-size="11.5" font-family="monospace">cherry=3</text>
+
+  <text x="379" y="206" text-anchor="middle" font-size="11.5" fill="#1e8449" font-weight="700">登記 Manifest，刪掉 WAL-1</text>
+
+  <path d="M 490 122 L 514 122" stroke="#6b6457" stroke-width="2.2" marker-end="url(#a4-gray)"/>
+
+  <!-- 步驟 3 -->
+  <rect x="522" y="14" width="224" height="216" rx="8" fill="#fef5e7" stroke="#ca6f1e" stroke-width="2"/>
+  <text x="634" y="38" text-anchor="middle" font-size="14" font-weight="700" fill="#ca6f1e">③ 更新/刪除再刷盤</text>
+
+  <rect x="536" y="52" width="196" height="66" rx="6" fill="#d4efdf" stroke="#1e8449" stroke-width="2"/>
+  <text x="546" y="70" font-size="11.5" font-weight="700" fill="#145a32">L0：SST-2（較新）</text>
+  <text x="546" y="89" font-size="11.5" font-family="monospace">apple=100, dog=4</text>
+  <text x="546" y="107" font-size="11.5" font-family="monospace" font-weight="700" fill="#c0392b">banana=墓碑 (Tombstone)</text>
+
+  <rect x="536" y="128" width="196" height="58" rx="6" fill="#fff" stroke="#999" stroke-width="1.5"/>
+  <text x="546" y="146" font-size="11.5" font-weight="700" fill="#6b6457">L0：SST-1（較舊・不動）</text>
+  <text x="546" y="165" font-size="11.5" font-family="monospace" fill="#6b6457">apple=1, banana=2</text>
+  <text x="546" y="180" font-size="11.5" font-family="monospace" fill="#6b6457">cherry=3</text>
+
+  <text x="634" y="210" text-anchor="middle" font-size="11.5" font-weight="700" fill="#c0392b">L0 兩檔 key 範圍有重疊！</text>
+</svg>
+<figcaption>圖 4：寫入、刷盤、更新與刪除的演變——舊檔 SST-1 永遠不原地修改</figcaption>
+</figure>
+
+<h3 id="s-10">階段 4：讀取（由新到舊，找到就停）</h3>
+<p>因為同一個 key 可能同時存在多個地方，讀取時必須嚴格按照<strong>由新到舊</strong>的順序查找，<strong>只要一找到（包含找到墓碑）就立刻停止</strong>：</p>
+<p style="text-align:center; font-weight:700; color:var(--ink-blue);"><code>memtable</code> → <code>immutable memtable</code> → <code>L0（由新到舊）</code> → <code>L1</code> → <code>L2</code> …</p>
+
+<p>用我們剛刷好的 <code>SST-2（新）</code> 和 <code>SST-1（舊）</code> 來看三個經典查詢案例：</p>
+<ul>
+  <li>查 <code>apple</code>：先查 SST-2，直接找到 <code>100</code>，立刻回傳，<strong>完全不再看 SST-1</strong>。</li>
+  <li>查 <code>banana</code>：先查 SST-2，碰到 <code>墓碑</code>，立刻回答「<strong>不存在</strong>」，不會誤回 SST-1 裡的舊值 <code>2</code>。</li>
+  <li>查 <code>cherry</code>：先問 SST-2 的<strong>布隆過濾器</strong>，它回答「一定沒有」，於是<strong>直接跳過整個 SST-2（連磁碟都不讀）</strong>，接著去 SST-1 找到 <code>3</code>！</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="LSM 讀取路徑圖解：查 apple 在 SST-2 命中 100 停止；查 banana 在 SST-2 遇墓碑停止；查 cherry 被 SST-2 布隆過濾器跳過後在 SST-1 找到 3">
+  <defs>
+    <marker id="a5-green" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#1e8449"/></marker>
+    <marker id="a5-red" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#c0392b"/></marker>
+    <marker id="a5-orange" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#ca6f1e"/></marker>
+  </defs>
+
+  <!-- 欄標題 -->
+  <text x="195" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#6b6457">memtable (空)</text>
+  <text x="380" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#1e8449">L0：SST-2（新）</text>
+  <text x="580" y="24" text-anchor="middle" font-size="13" font-weight="700" fill="#2471a3">L0：SST-1（舊）</text>
+
+  <!-- 路線 1：apple -->
+  <rect x="16" y="42" width="110" height="44" rx="6" fill="#d4efdf" stroke="#1e8449" stroke-width="2"/>
+  <text x="71" y="69" text-anchor="middle" font-size="13" font-weight="700" fill="#145a32">查 apple</text>
+  <path d="M 126 64 L 278 64" stroke="#1e8449" stroke-width="2" marker-end="url(#a5-green)"/>
+  <rect x="286" y="42" width="188" height="44" rx="6" fill="#d4efdf" stroke="#1e8449" stroke-width="2"/>
+  <text x="380" y="61" text-anchor="middle" font-size="12.5" font-weight="700" fill="#145a32">命中 apple=100！</text>
+  <text x="380" y="78" text-anchor="middle" font-size="11" fill="#1e8449">立刻回傳 100，停！</text>
+  <rect x="498" y="42" width="166" height="44" rx="6" fill="#f5f5f5" stroke="#ccc" stroke-dasharray="4,3"/>
+  <text x="581" y="68" text-anchor="middle" font-size="11.5" fill="#999">（不需查看）</text>
+
+  <!-- 路線 2：banana -->
+  <rect x="16" y="106" width="110" height="44" rx="6" fill="#fdecea" stroke="#c0392b" stroke-width="2"/>
+  <text x="71" y="133" text-anchor="middle" font-size="13" font-weight="700" fill="#c0392b">查 banana</text>
+  <path d="M 126 128 L 278 128" stroke="#c0392b" stroke-width="2" marker-end="url(#a5-red)"/>
+  <rect x="286" y="106" width="188" height="44" rx="6" fill="#fdecea" stroke="#c0392b" stroke-width="2"/>
+  <text x="380" y="125" text-anchor="middle" font-size="12.5" font-weight="700" fill="#c0392b">碰到 banana=墓碑！</text>
+  <text x="380" y="142" text-anchor="middle" font-size="11" fill="#c0392b">直接回答「不存在」，停！</text>
+  <rect x="498" y="106" width="166" height="44" rx="6" fill="#f5f5f5" stroke="#ccc" stroke-dasharray="4,3"/>
+  <text x="581" y="132" text-anchor="middle" font-size="11.5" fill="#999">（不需查看）</text>
+
+  <!-- 路線 3：cherry -->
+  <rect x="16" y="170" width="110" height="54" rx="6" fill="#eef6fc" stroke="#2471a3" stroke-width="2"/>
+  <text x="71" y="202" text-anchor="middle" font-size="13" font-weight="700" fill="#2471a3">查 cherry</text>
+  <path d="M 126 197 L 278 197" stroke="#ca6f1e" stroke-width="2" marker-end="url(#a5-orange)"/>
+  <rect x="286" y="170" width="188" height="54" rx="6" fill="#fef5e7" stroke="#ca6f1e" stroke-width="2" stroke-dasharray="5,3"/>
+  <text x="380" y="191" text-anchor="middle" font-size="12" font-weight="700" fill="#ca6f1e">布隆過濾器：一定沒有！</text>
+  <text x="380" y="211" text-anchor="middle" font-size="11" fill="#6b6457">省去讀磁碟，直接跳過 →</text>
+  <path d="M 474 197 L 490 197" stroke="#1e8449" stroke-width="2" marker-end="url(#a5-green)"/>
+  <rect x="498" y="170" width="244" height="54" rx="6" fill="#d4efdf" stroke="#1e8449" stroke-width="2"/>
+  <text x="620" y="191" text-anchor="middle" font-size="12.5" font-weight="700" fill="#145a32">在 SST-1 命中 cherry=3！</text>
+  <text x="620" y="211" text-anchor="middle" font-size="11" fill="#1e8449">稀疏索引定位後回傳 3</text>
+</svg>
+<figcaption>圖 5：LSM 讀取路徑——由新到舊、遇墓碑即停、布隆過濾器跳過無關檔案</figcaption>
+</figure>
+
+<h3 id="s-11">階段 5：合併（L0 → L1 壓實與清墓碑）</h3>
+<p>現在 <code>L0</code> 已經累積 2 個檔案，達到門檻！背景執行緒啟動<strong>合併（Compaction）</strong>，把 <code>SST-1</code>、<code>SST-2</code> 以及 <code>L1</code> 中 key 範圍重疊的檔案（目前 L1 是空的）一起做歸併排序：</p>
+
+<ul>
+  <li>產出全新的 <code>L1：SST-3 [apple=100, cherry=3, dog=4]</code>。</li>
+  <li>舊版本 <code>apple=1</code> 被丟棄，空間回收。</li>
+  <li>因為更深層（L2 以下）確定沒有 <code>banana</code>，所以 <code>banana=墓碑</code> 也終於可以一起清掉了！</li>
+  <li>最後先更新 <code>Manifest</code>（原子切換新檔案清單），再把舊的 <code>SST-1</code> 和 <code>SST-2</code> 刪掉。之後 L1 滿了，就用同樣的方式併入 L2。</li>
+</ul>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 225" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="L0 到 L1 壓實圖解：SST-2 與 SST-1 合併為 L1 的 SST-3，移除過期的 apple=1 與無更深層資料的 banana 墓碑">
+  <defs>
+    <marker id="a6-green" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#1e8449"/></marker>
+  </defs>
+
+  <!-- 左：L0 兩個檔 -->
+  <rect x="16" y="16" width="286" height="192" rx="8" fill="#fef5e7" stroke="#ca6f1e" stroke-width="2"/>
+  <text x="159" y="40" text-anchor="middle" font-size="14" font-weight="700" fill="#ca6f1e">合併前：L0（2 個檔案已滿）</text>
+
+  <rect x="32" y="54" width="254" height="62" rx="6" fill="#fff" stroke="#1e8449" stroke-width="1.8"/>
+  <text x="44" y="73" font-size="12" font-weight="700" fill="#1e8449">SST-2（新）</text>
+  <text x="44" y="96" font-size="12" font-family="monospace">apple=100 | <tspan fill="#c0392b" font-weight="700">banana=墓碑</tspan> | dog=4</text>
+
+  <rect x="32" y="130" width="254" height="62" rx="6" fill="#fff" stroke="#999" stroke-width="1.5"/>
+  <text x="44" y="149" font-size="12" font-weight="700" fill="#6b6457">SST-1（舊）</text>
+  <text x="44" y="172" font-size="12" font-family="monospace"><tspan fill="#c0392b" text-decoration="line-through">apple=1</tspan> | <tspan fill="#c0392b" text-decoration="line-through">banana=2</tspan> | cherry=3</text>
+
+  <!-- 中間箭頭 -->
+  <path d="M 308 112 L 392 112" stroke="#1e8449" stroke-width="3" marker-end="url(#a6-green)"/>
+  <text x="350" y="96" text-anchor="middle" font-size="12.5" font-weight="700" fill="#1e8449">背景壓實</text>
+  <text x="350" y="132" text-anchor="middle" font-size="11" fill="#6b6457">Compaction</text>
+
+  <!-- 右：L1 結果 -->
+  <rect x="404" y="16" width="340" height="192" rx="8" fill="#eafaf1" stroke="#1e8449" stroke-width="2"/>
+  <text x="574" y="40" text-anchor="middle" font-size="14" font-weight="700" fill="#1e8449">合併後：L0 清空，L1 產生 SST-3</text>
+
+  <rect x="422" y="56" width="304" height="62" rx="6" fill="#d4efdf" stroke="#1e8449" stroke-width="2"/>
+  <text x="436" y="76" font-size="12.5" font-weight="700" fill="#145a32">L1：SST-3（乾淨、無重複、無墓碑）</text>
+  <text x="436" y="100" font-size="13" font-family="monospace" font-weight="700" fill="#2c2c2c">apple=100 | cherry=3 | dog=4</text>
+
+  <rect x="422" y="130" width="304" height="62" rx="6" fill="#fffdf5" stroke="#8e44ad" stroke-width="1.5"/>
+  <text x="436" y="150" font-size="12" font-weight="700" fill="#8e44ad">善後兩步（順序不能顛倒）：</text>
+  <text x="436" y="168" font-size="11.5" fill="#2c2c2c">1. 更新 Manifest：登記 SST-3，移除 SST-1、SST-2</text>
+  <text x="436" y="184" font-size="11.5" fill="#2c2c2c">2. 刪除磁碟上的舊檔 SST-1、SST-2</text>
+</svg>
+<figcaption>圖 6：Compaction 把重疊的 L0 檔案合併到 L1，順便回收舊版本與墓碑空間</figcaption>
+</figure>
+
+<h3 id="s-12">階段 6：當機恢復（Manifest + 重放 WAL）</h3>
+<p>假設剛寫完 <code>egg=5</code>，還沒湊滿 3 筆刷盤，機器就突然斷電當機了！記憶體裡的 <code>memtable</code> 瞬間蒸發，重啟後怎麼把資料找回來？</p>
+<ol>
+  <li><strong>讀 Manifest</strong>：知道磁碟上有效的 SSTable 是 <code>L1: SST-3</code>。</li>
+  <li><strong>重放（Replay）WAL</strong>：依序讀回尚未被刪除的 WAL 日誌，把裡面的 <code>egg=5</code> 重新放回 <code>memtable</code>。</li>
+  <li><strong>恢復對外服務</strong>：一筆資料都沒丟！</li>
+</ol>
+
+<div class="callout-warn">
+  <strong>重要前提：WAL 必須真的落盤（<code>fsync</code>）</strong><br>
+  作業系統通常會先把寫入暫存在 Page Cache 裡。如果寫 WAL 時沒有呼叫 <code>fsync</code> 強制刷進實體磁碟，突然斷電時，剛寫的那一筆 <code>egg=5</code> 仍有可能遺失。實務上常在「每筆 fsync（最安全）」與「批次 fsync（吞吐高）」之間取捨。
+</div>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 205" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="當機恢復流程圖：memtable 遺失後，重啟先讀 Manifest 載入 SST-3，再重放 WAL 還原 egg=5 至 memtable">
+  <defs>
+    <marker id="a7-purple" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#8e44ad"/></marker>
+    <marker id="a7-orange" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#ca6f1e"/></marker>
+    <marker id="a7-green" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#1e8449"/></marker>
+  </defs>
+
+  <!-- 當機現場 -->
+  <rect x="16" y="20" width="188" height="164" rx="8" fill="#fdecea" stroke="#c0392b" stroke-width="2"/>
+  <text x="110" y="46" text-anchor="middle" font-size="14" font-weight="700" fill="#c0392b">⚡ 突然當機！</text>
+  <rect x="30" y="60" width="160" height="48" rx="5" fill="#fff" stroke="#c0392b" stroke-dasharray="4,3"/>
+  <text x="110" y="80" text-anchor="middle" font-size="12" font-weight="700" fill="#c0392b">memtable 消失</text>
+  <text x="110" y="98" text-anchor="middle" font-size="11" font-family="monospace" fill="#999">egg=5 (未刷盤)</text>
+  <rect x="30" y="120" width="160" height="50" rx="5" fill="#fdf2e9" stroke="#ca6f1e"/>
+  <text x="110" y="140" text-anchor="middle" font-size="11.5" font-weight="700" fill="#ca6f1e">磁碟安然無恙：</text>
+  <text x="110" y="158" text-anchor="middle" font-size="11" fill="#2c2c2c">Manifest + SST-3 + WAL</text>
+
+  <!-- 步驟 1 & 2 -->
+  <path d="M 204 74 L 258 74" stroke="#8e44ad" stroke-width="2.2" marker-end="url(#a7-purple)"/>
+  <rect x="266" y="34" width="218" height="62" rx="7" fill="#f5eef8" stroke="#8e44ad" stroke-width="2"/>
+  <text x="375" y="58" text-anchor="middle" font-size="13" font-weight="700" fill="#8e44ad">① 讀取 Manifest</text>
+  <text x="375" y="79" text-anchor="middle" font-size="11.5" fill="#2c2c2c">找回磁碟檔案：L1 有 SST-3</text>
+
+  <path d="M 204 144 L 258 144" stroke="#ca6f1e" stroke-width="2.2" marker-end="url(#a7-orange)"/>
+  <rect x="266" y="112" width="218" height="62" rx="7" fill="#fdf2e9" stroke="#ca6f1e" stroke-width="2"/>
+  <text x="375" y="136" text-anchor="middle" font-size="13" font-weight="700" fill="#ca6f1e">② 重放 WAL 日誌</text>
+  <text x="375" y="157" text-anchor="middle" font-size="11.5" fill="#2c2c2c">把 egg=5 放回 memtable</text>
+
+  <!-- 恢復結果 -->
+  <path d="M 484 65 L 542 96" stroke="#1e8449" stroke-width="2.2" marker-end="url(#a7-green)"/>
+  <path d="M 484 143 L 542 112" stroke="#1e8449" stroke-width="2.2" marker-end="url(#a7-green)"/>
+
+  <rect x="550" y="34" width="194" height="140" rx="8" fill="#eafaf1" stroke="#1e8449" stroke-width="2"/>
+  <text x="647" y="62" text-anchor="middle" font-size="14" font-weight="700" fill="#1e8449">③ 恢復服務！</text>
+  <rect x="566" y="76" width="162" height="36" rx="5" fill="#eef6fc" stroke="#2471a3"/>
+  <text x="647" y="99" text-anchor="middle" font-size="12" font-family="monospace">memtable: egg=5</text>
+  <rect x="566" y="122" width="162" height="38" rx="5" fill="#d4efdf" stroke="#1e8449"/>
+  <text x="647" y="146" text-anchor="middle" font-size="11.5" font-family="monospace">L1: SST-3 (a,c,d)</text>
+</svg>
+<figcaption>圖 7：Crash Recovery（崩潰恢復）——靠 Manifest 找回磁碟分層，靠 WAL 重建記憶體</figcaption>
+</figure>
+
+<h3 id="s-13">互動教室：一步步親手操作 LSM 引擎</h3>
+<p>點擊「上一步 / 下一步」親自看每個組件在六個階段怎麼變化，而且在<strong>任何階段</strong>都可以點底下的「查詢測試」按鈕，看讀取路徑與布隆過濾器實際怎麼運作！</p>
+
+<div class="sim-box" id="lsm-sim">
+  <div class="sim-controls">
+    <button type="button" class="sim-btn secondary" id="btn-prev">&larr; 上一步</button>
+    <button type="button" class="sim-btn" id="btn-next">下一步 &rarr;</button>
+    <button type="button" class="sim-btn secondary" id="btn-reset">重置到起點</button>
+    <span id="sim-progress" style="font-family:var(--hand-title); color:var(--ink-soft); margin-left:auto;"></span>
+  </div>
+
+  <div class="sim-caption" id="sim-caption"></div>
+
+  <div class="sim-zones">
+    <div class="sim-zone mem">
+      <h5>🧠 記憶體（Memory）</h5>
+      <div class="sim-sub" id="box-mem">
+        <div class="sim-label"><span>memtable（上限 3 筆）</span><span id="mem-count">0/3</span></div>
+        <div class="sim-chips" id="slots-mem"></div>
+      </div>
+      <div class="sim-sub" id="box-imm">
+        <div class="sim-label"><span>immutable memtable</span><span>唯讀待刷盤</span></div>
+        <div class="sim-chips" id="slots-imm"></div>
+      </div>
+    </div>
+
+    <div class="sim-zone disk">
+      <h5>💾 磁碟（Disk）</h5>
+      <div class="sim-sub" id="box-wal">
+        <div class="sim-label"><span>WAL（預寫日誌）</span><span>順序追加</span></div>
+        <div class="sim-chips" id="slots-wal"></div>
+      </div>
+      <div class="sim-sub" id="box-l0">
+        <div class="sim-label"><span>L0 層 SSTable（滿 2 檔壓實）</span><span>新 → 舊</span></div>
+        <div class="sim-chips" id="slots-l0"></div>
+      </div>
+      <div class="sim-sub" id="box-l1">
+        <div class="sim-label"><span>L1 層 SSTable</span><span>範圍不重疊</span></div>
+        <div class="sim-chips" id="slots-l1"></div>
+      </div>
+      <div class="sim-sub" id="box-manifest">
+        <div class="sim-label"><span>Manifest（有效檔案清單）</span><span>中繼資料</span></div>
+        <div class="sim-chips" id="slots-manifest"></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="sim-query-bar">
+    <div class="sim-controls" style="margin-bottom:0.35rem;">
+      <strong style="font-size:0.95rem;">🔎 試試讀取現在的狀態：</strong>
+      <button type="button" class="sim-btn query" onclick="lsmQuery('apple')">查 apple</button>
+      <button type="button" class="sim-btn query" onclick="lsmQuery('banana')">查 banana</button>
+      <button type="button" class="sim-btn query" onclick="lsmQuery('cherry')">查 cherry</button>
+      <button type="button" class="sim-btn query" onclick="lsmQuery('egg')">查 egg</button>
+    </div>
+    <div class="sim-query-log" id="sim-query-log">點上方任意一個 key，看看目前會走哪條讀取路徑！</div>
+  </div>
+</div>
+
+<h2 id="s-14">四、這套流程有哪些正式名稱？</h2>
+<p>整套架構就叫做 <strong>LSM 樹（Log-Structured Merge Tree，日誌結構合併樹）</strong>，以它打造出來的儲存引擎稱為 <strong>LSM 儲存引擎</strong>，最有名的代表就是 <strong>LevelDB</strong> 和 <strong>RocksDB</strong>。</p>
+
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>流程中的動作</th>
+  <th>正式英文名稱</th>
+  <th>中文與常見別稱</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td>先寫日誌再寫記憶體</td>
+  <td><code>WAL</code>（Write-Ahead Logging）</td>
+  <td>預寫日誌</td>
+</tr>
+<tr>
+  <td>memtable 寫成 L0 檔案</td>
+  <td><code>Flush</code></td>
+  <td>刷盤；LevelDB / RocksDB 也稱 <code>minor compaction</code></td>
+</tr>
+<tr>
+  <td>L0 → L1 → L2 背景合併</td>
+  <td><code>Compaction</code></td>
+  <td>壓實；也稱 <code>major compaction</code></td>
+</tr>
+<tr>
+  <td>L0 可重疊、L1 以下同層不重疊的分層合併策略</td>
+  <td><code>Leveled Compaction</code></td>
+  <td>分層壓實</td>
+</tr>
+<tr>
+  <td>當機重啟後讀 Manifest 並重放 WAL</td>
+  <td><code>Crash Recovery</code></td>
+  <td>崩潰恢復</td>
+</tr>
+</tbody>
+</table></div>
+
+<div class="callout-warn">
+  <strong>小心名詞在不同系統的差異：</strong><code>major compaction</code> 在不同資料庫裡意思不太一樣。在 LevelDB / RocksDB 常指層與層之間的壓實；但在 <strong>HBase</strong> 和 <strong>Cassandra</strong> 裡，它通常是指把某個區間裡的<strong>全部檔案合併成單一大檔案</strong>。
+</div>
+
+<p>之後如果想深入查資料，直接搜尋 <strong>「LSM Tree」</strong> 就能找到整套流程，搜尋 <strong>「Leveled Compaction」</strong> 則專攻合併策略。面試或技術討論時，只要說「<strong>LSM Tree 的寫入路徑（write path）和讀取路徑（read path）</strong>」，對方就會立刻懂你在講哪一段。</p>
+
+<h2 id="s-15">五、一句話總結</h2>
+<p>LSM 儲存引擎的核心取捨非常清晰：<strong>把寫入變成最快的「順序追加（WAL）+ 記憶體排序（memtable）」，把整理的代價延後到背景（Flush + Compaction）</strong>。</p>
+
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>面向</th>
+  <th>LSM 儲存引擎的表現</th>
+  <th>背後的關鍵設計</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><strong>寫入（Write Path）</strong></td>
+  <td><strong>非常快</strong>（高吞吐、適合寫多場景）</td>
+  <td>前景只有順序寫 WAL 與寫記憶體，不改舊磁碟檔</td>
+</tr>
+<tr>
+  <td><strong>讀取（Read Path）</strong></td>
+  <td>較複雜，可能需要跨多層找</td>
+  <td>靠<strong>稀疏索引</strong>（少讀磁碟）與<strong>布隆過濾器</strong>（跳過無關檔）加速</td>
+</tr>
+<tr>
+  <td><strong>刪除與更新</strong></td>
+  <td>不會馬上省空間</td>
+  <td>寫入新值或<strong>墓碑</strong>，等背景 <strong>Compaction</strong> 時統一清理回收</td>
+</tr>
+<tr>
+  <td><strong>可靠性</strong></td>
+  <td>當機不丟已落盤資料</td>
+  <td>重啟讀 <strong>Manifest</strong> 找回各層 SSTable，重放 <strong>WAL</strong> 還原 memtable</td>
+</tr>
+</tbody>
+</table></div>
+
+</div>
+<div class="folded-corner"></div>
+</article>
+
+<aside class="toc"><h2>目錄</h2><ul>
+  <li class="lv2"><a href="#s-1">一、先看全景：SSTable 與 LSM 儲存引擎的關係</a></li>
+  <li class="lv3"><a href="#s-2">核心組件一張表看懂</a></li>
+  <li class="lv2"><a href="#s-3">二、認識 SSTable：有序、不可變的磁碟檔案</a></li>
+  <li class="lv3"><a href="#s-4">動作 1：產生（排好序一次寫出 + 稀疏索引）</a></li>
+  <li class="lv3"><a href="#s-5">動作 2：查詢（先找區塊，再找 key）</a></li>
+  <li class="lv3"><a href="#s-6">動作 3：合併（雙指標一路往前掃）</a></li>
+  <li class="lv3"><a href="#s-7">三個動作的時間複雜度</a></li>
+  <li class="lv2"><a href="#s-8">三、一個小例子，走完 LSM 六大階段</a></li>
+  <li class="lv3"><a href="#s-9">階段 1～3：寫入、刷盤、更新與刪除（墓碑）</a></li>
+  <li class="lv3"><a href="#s-10">階段 4：讀取（由新到舊，找到就停）</a></li>
+  <li class="lv3"><a href="#s-11">階段 5：合併（L0 → L1 壓實與清墓碑）</a></li>
+  <li class="lv3"><a href="#s-12">階段 6：當機恢復（Manifest + 重放 WAL）</a></li>
+  <li class="lv3"><a href="#s-13">互動教室：一步步親手操作 LSM 引擎</a></li>
+  <li class="lv2"><a href="#s-14">四、這套流程有哪些正式名稱？</a></li>
+  <li class="lv2"><a href="#s-15">五、一句話總結</a></li>
+</ul></aside>
+</div>
+</div>
+
+<script>
+(function () {
+  var STEPS = [
+    {
+      badge: '步驟 1 / 7',
+      title: '初始寫入（WAL + memtable）',
+      desc: '依序寫入 apple=1、banana=2、cherry=3。每筆都先追加到 WAL，再寫入記憶體中的 memtable（自動排好序）。此時 memtable 達到 3/3 滿載！',
+      mem: [{ k: 'apple', v: '1' }, { k: 'banana', v: '2' }, { k: 'cherry', v: '3' }],
+      imm: [],
+      wal: ['WAL-1: apple=1, banana=2, cherry=3'],
+      l0: [],
+      l1: [],
+      manifest: []
+    },
+    {
+      badge: '步驟 2 / 7',
+      title: '切換 immutable 並背景刷盤（Flush）',
+      desc: 'memtable 滿了，立刻轉成唯讀的 immutable memtable，同時開一組新的空 memtable 繼續接寫入；背景把舊資料順序寫成 L0 的 SST-1，登記 Manifest 後刪除 WAL-1。',
+      mem: [],
+      imm: [],
+      wal: [],
+      l0: [{ name: 'SST-1', items: [{ k: 'apple', v: '1' }, { k: 'banana', v: '2' }, { k: 'cherry', v: '3' }] }],
+      l1: [],
+      manifest: ['L0: SST-1']
+    },
+    {
+      badge: '步驟 3 / 7',
+      title: '更新與刪除（不改舊檔，寫新值與墓碑）',
+      desc: '執行 apple=100、刪除 banana、寫入 dog=4。SST-1 完全不動！刪除被記為「banana=墓碑」。新 memtable 又寫滿 3/3，準備再次刷盤。',
+      mem: [{ k: 'apple', v: '100', cls: 'new' }, { k: 'banana', v: '墓碑', cls: 'tomb' }, { k: 'dog', v: '4', cls: 'new' }],
+      imm: [],
+      wal: ['WAL-2: apple=100, banana=墓碑, dog=4'],
+      l0: [{ name: 'SST-1', items: [{ k: 'apple', v: '1' }, { k: 'banana', v: '2' }, { k: 'cherry', v: '3' }] }],
+      l1: [],
+      manifest: ['L0: SST-1']
+    },
+    {
+      badge: '步驟 4 / 7',
+      title: '第二次刷盤：L0 出現兩份重疊檔案',
+      desc: '刷出 SST-2（較新），登記 Manifest 並刪除 WAL-2。現在 L0 同時有 SST-2 與 SST-1！試試點底下「查 apple / banana / cherry」，觀察由新到舊與布隆過濾器的效果。',
+      mem: [],
+      imm: [],
+      wal: [],
+      l0: [
+        { name: 'SST-2 (新)', items: [{ k: 'apple', v: '100', cls: 'new' }, { k: 'banana', v: '墓碑', cls: 'tomb' }, { k: 'dog', v: '4', cls: 'new' }] },
+        { name: 'SST-1 (舊)', items: [{ k: 'apple', v: '1' }, { k: 'banana', v: '2' }, { k: 'cherry', v: '3' }] }
+      ],
+      l1: [],
+      manifest: ['L0: SST-2', 'L0: SST-1']
+    },
+    {
+      badge: '步驟 5 / 7',
+      title: '觸發壓實（Compaction：L0 → L1）',
+      desc: 'L0 滿 2 檔，背景合併 SST-2 與 SST-1 產生 L1 的 SST-3。舊的 apple=1 被淘汰；因更深層沒有 banana，墓碑也一併清掉！更新 Manifest 後刪除 SST-1、SST-2。',
+      mem: [],
+      imm: [],
+      wal: [],
+      l0: [],
+      l1: [
+        { name: 'SST-3', items: [{ k: 'apple', v: '100', cls: 'new' }, { k: 'cherry', v: '3' }, { k: 'dog', v: '4', cls: 'new' }] }
+      ],
+      manifest: ['L1: SST-3']
+    },
+    {
+      badge: '步驟 6 / 7',
+      title: '寫入 egg=5 後突然當機！',
+      desc: '剛寫入 egg=5（已落盤 WAL-3），還沒滿 3 筆刷盤就斷電當機！記憶體裡的 memtable 瞬間清空消失，但磁碟上的 Manifest、SST-3 與 WAL-3 都還在。',
+      crash: true,
+      mem: [],
+      imm: [],
+      wal: ['WAL-3 (已 fsync): egg=5'],
+      l0: [],
+      l1: [
+        { name: 'SST-3', items: [{ k: 'apple', v: '100' }, { k: 'cherry', v: '3' }, { k: 'dog', v: '4' }] }
+      ],
+      manifest: ['L1: SST-3']
+    },
+    {
+      badge: '步驟 7 / 7',
+      title: '崩潰恢復（Crash Recovery）完成',
+      desc: '重啟後先讀 Manifest 找回 L1 的 SST-3，再重放 WAL-3 把 egg=5 還原回 memtable，正式恢復服務，資料零遺失！',
+      mem: [{ k: 'egg', v: '5', cls: 'new' }],
+      imm: [],
+      wal: ['WAL-3 (已重放): egg=5'],
+      l0: [],
+      l1: [
+        { name: 'SST-3', items: [{ k: 'apple', v: '100' }, { k: 'cherry', v: '3' }, { k: 'dog', v: '4' }] }
+      ],
+      manifest: ['L1: SST-3']
+    }
+  ];
+
+  var idx = 0;
+
+  function chip(text, cls) {
+    return '<span class="sim-chip ' + (cls || '') + '">' + text + '</span>';
+  }
+
+  function renderKVList(list) {
+    if (!list.length) return '<span class="sim-empty">（空）</span>';
+    return list.map(function (it) { return chip(it.k + '=' + it.v, it.cls); }).join('');
+  }
+
+  function renderSSTList(list) {
+    if (!list.length) return '<span class="sim-empty">（空）</span>';
+    return list.map(function (f) {
+      var body = f.items.map(function (it) { return it.k + '=' + it.v; }).join(', ');
+      return '<div style="width:100%; margin-bottom:4px;">' +
+        '<strong style="font-size:0.82rem; color:var(--ink-green);">' + f.name + '</strong> ' +
+        chip('[' + body + ']', f.name.indexOf('新') !== -1 || f.name === 'SST-3' ? 'new' : '') +
+        '</div>';
+    }).join('');
+  }
+
+  function clearBoxHighlights() {
+    ['box-mem', 'box-imm', 'box-wal', 'box-l0', 'box-l1', 'box-manifest'].forEach(function (id) {
+      var el = document.getElementById(id);
+      el.classList.remove('hit', 'skip', 'crash');
+    });
+  }
+
+  function render() {
+    var st = STEPS[idx];
+    clearBoxHighlights();
+    document.getElementById('sim-progress').textContent = st.badge;
+    document.getElementById('sim-caption').innerHTML =
+      '<span class="sim-step-badge">' + st.badge + '</span><strong>' + st.title + '</strong><br>' + st.desc;
+    document.getElementById('mem-count').textContent = st.mem.length + '/3';
+    document.getElementById('slots-mem').innerHTML = st.crash
+      ? '<span class="sim-chip tomb">⚡ 斷電清空（原 egg=5 遺失）</span>'
+      : renderKVList(st.mem);
+    if (st.crash) document.getElementById('box-mem').classList.add('crash');
+
+    document.getElementById('slots-imm').innerHTML = renderKVList(st.imm);
+    document.getElementById('slots-wal').innerHTML = st.wal.length
+      ? st.wal.map(function (w) { return chip(w, 'wal'); }).join('')
+      : '<span class="sim-empty">（空／舊日誌已清理）</span>';
+    document.getElementById('slots-l0').innerHTML = renderSSTList(st.l0);
+    document.getElementById('slots-l1').innerHTML = renderSSTList(st.l1);
+    document.getElementById('slots-manifest').innerHTML = st.manifest.length
+      ? st.manifest.map(function (m) { return chip(m, 'meta'); }).join('')
+      : '<span class="sim-empty">（尚無 SSTable）</span>';
+
+    document.getElementById('btn-prev').disabled = idx === 0;
+    document.getElementById('btn-next').disabled = idx === STEPS.length - 1;
+    document.getElementById('sim-query-log').textContent = '點上方任意一個 key，看看目前會走哪條讀取路徑！';
+  }
+
+  window.lsmQuery = function (key) {
+    var st = STEPS[idx];
+    clearBoxHighlights();
+    if (st.crash) {
+      document.getElementById('box-mem').classList.add('crash');
+      document.getElementById('sim-query-log').textContent =
+        '⚡ 系統目前處於當機狀態，請點「下一步」執行崩潰恢復後再查詢！';
+      return;
+    }
+    var trace = [];
+    // 1. memtable
+    var hitMem = st.mem.find(function (it) { return it.k === key; });
+    if (hitMem) {
+      document.getElementById('box-mem').classList.add('hit');
+      trace.push('① memtable 命中 ' + key + '=' + hitMem.v + (hitMem.v === '墓碑' ? ' → 立刻回答「不存在」' : ' → 立刻回傳 ' + hitMem.v));
+      document.getElementById('sim-query-log').textContent = trace.join(' ｜ ');
+      return;
+    }
+    trace.push('① memtable 無');
+
+    // 2. L0 (new to old)
+    for (var i = 0; i < st.l0.length; i++) {
+      var f = st.l0[i];
+      var hit = f.items.find(function (it) { return it.k === key; });
+      if (hit) {
+        document.getElementById('box-l0').classList.add('hit');
+        trace.push('L0 ' + f.name + ' 命中 ' + key + '=' + hit.v + (hit.v === '墓碑' ? ' → 遇墓碑立刻回答「不存在」' : ' → 立刻回傳 ' + hit.v));
+        document.getElementById('sim-query-log').textContent = trace.join(' → ');
+        return;
+      } else {
+        trace.push('L0 ' + f.name + ' 布隆過濾器說無（跳過）');
+      }
+    }
+
+    // 3. L1
+    for (var j = 0; j < st.l1.length; j++) {
+      var f1 = st.l1[j];
+      var hit1 = f1.items.find(function (it) { return it.k === key; });
+      if (hit1) {
+        document.getElementById('box-l1').classList.add('hit');
+        trace.push('L1 ' + f1.name + ' 命中 ' + key + '=' + hit1.v + ' → 回傳 ' + hit1.v);
+        document.getElementById('sim-query-log').textContent = trace.join(' → ');
+        return;
+      } else {
+        trace.push('L1 ' + f1.name + ' 布隆過濾器說無（跳過）');
+      }
+    }
+
+    trace.push('結果：查無 ' + key + '（不存在）');
+    document.getElementById('sim-query-log').textContent = trace.join(' → ');
+  };
+
+  document.getElementById('btn-prev').addEventListener('click', function () {
+    if (idx > 0) { idx--; render(); }
+  });
+  document.getElementById('btn-next').addEventListener('click', function () {
+    if (idx < STEPS.length - 1) { idx++; render(); }
+  });
+  document.getElementById('btn-reset').addEventListener('click', function () {
+    idx = 0; render();
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>
