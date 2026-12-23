@@ -142,6 +142,7 @@
   <li class="lv2"><a href="#s-8">三、一個小例子，走完 LSM 六大階段</a></li>
   <li class="lv3"><a href="#s-9">階段 1～3：寫入、刷盤、更新與刪除（墓碑）</a></li>
   <li class="lv3"><a href="#s-10">階段 4：讀取（由新到舊，找到就停）</a></li>
+  <li class="lv3"><a href="#s-10b">深入讀取：三層定位（先找檔案，再找區塊）</a></li>
   <li class="lv3"><a href="#s-11">階段 5：合併（L0 → L1 壓實與清墓碑）</a></li>
   <li class="lv3"><a href="#s-12">階段 6：當機恢復（Manifest + 重放 WAL）</a></li>
   <li class="lv3"><a href="#s-13">互動教室：一步步親手操作 LSM 引擎</a></li>
@@ -310,8 +311,8 @@
 </tr>
 <tr>
   <td><strong>Manifest</strong></td>
-  <td>磁碟</td>
-  <td>總帳本：記錄目前有哪些有效的 SSTable、分別在哪一層</td>
+  <td>磁碟（啟動後載入記憶體）</td>
+  <td>總帳本：記錄目前有哪些有效的 SSTable、分別在哪一層，以及每個檔案的<strong>最小／最大 key</strong></td>
 </tr>
 </tbody>
 </table></div>
@@ -684,6 +685,149 @@ mango  → 位置 8192</code></pre>
 <figcaption>圖 5：LSM 讀取路徑——由新到舊、遇墓碑即停、布隆過濾器跳過無關檔案</figcaption>
 </figure>
 
+<h3 id="s-10b">深入讀取：三層定位（先找檔案，再找區塊）</h3>
+<p>讀到這裡，你可能會冒出一個好問題：「前面說查稀疏索引得到<strong>位置 4096</strong>，但磁碟上有那麼多 SSTable，怎麼知道是<strong>哪一個檔案的 4096</strong>？」</p>
+<p>答案很簡單：<strong>先決定看哪個 SSTable，再查那個檔案自己的稀疏索引</strong>。每個 SSTable 都各自附帶一份索引，所以查到 <code>4096</code> 時，引擎早就知道它是哪個檔案的 <code>4096</code> 了。</p>
+
+<h4>怎麼決定要看哪個檔案？</h4>
+<p>靠前面提過的 <strong>Manifest</strong>。它不只記錄每個檔案在哪一層，還記錄了每個檔案的<strong>最小 key 和最大 key</strong>。引擎啟動後，會把這份清單常駐在記憶體裡：</p>
+<pre class="code"><span class="code-lang">text</span><code>L0：SST-9  [banana ~ peach]    ← 新（L0 範圍可重疊）
+    SST-8  [apple  ~ mango]    ← 舊
+
+L1：SST-3  [apple  ~ fig]      （L1 以下同層範圍不重疊，天然有序）
+    SST-4  [grape  ~ lemon]
+    SST-5  [mango  ~ zebra]</code></pre>
+
+<h4>實際走一次：查詢 <code>kiwi</code> 的完整過程</h4>
+<p>假設 <code>memtable</code>（與 <code>immutable memtable</code>）裡都沒有 <code>kiwi</code>：</p>
+<ol>
+  <li><strong>先查 L0</strong>（範圍可能重疊，必須從新到舊逐個檢查）：
+    <ul>
+      <li><code>SST-9</code> 的範圍 <code>[banana ~ peach]</code> 包含 <code>kiwi</code>，但它的<strong>布隆過濾器</strong>說一定沒有 → 跳過。</li>
+      <li><code>SST-8</code> 的範圍 <code>[apple ~ mango]</code> 也包含 <code>kiwi</code>，但布隆過濾器同樣說沒有 → 跳過。</li>
+    </ul>
+  </li>
+  <li><strong>再查 L1</strong>（同層檔案範圍互不重疊，直接做<strong>二分搜尋</strong>）：
+    <ul>
+      <li>比對範圍後，立刻鎖定<strong>只有 <code>SST-4 [grape ~ lemon]</code> 可能有 <code>kiwi</code></strong>。</li>
+      <li>問 <code>SST-4</code> 的布隆過濾器，回答「可能有」→ 接著查 <code>SST-4</code> 自己的稀疏索引，得到區塊起點<strong>位置 <code>4096</code></strong>。</li>
+      <li>從磁碟讀取 <code>SST-4</code> 從 <code>4096</code> 開始的那一塊，在區塊內搜尋，找到 <code>kiwi=8</code>！</li>
+    </ul>
+  </li>
+  <li>如果 <code>SST-4</code> 裡還是沒找到，就繼續往 <code>L2</code> 重複同樣的動作。</li>
+</ol>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 355" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="LSM 三層定位查找 kiwi 圖解：第一步在記憶體靠 Manifest 範圍與布隆過濾器跳過 L0 的 SST-9 與 SST-8，在 L1 二分搜尋鎖定 SST-4；第二步查 SST-4 的稀疏索引得到位置 4096；第三步讀磁碟中 SST-4 的 4096 區塊找到 kiwi=8">
+  <defs>
+    <marker id="a5b-blue" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#2471a3"/></marker>
+    <marker id="a5b-green" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#1e8449"/></marker>
+    <marker id="a5b-red" markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto"><path d="M0,0 L0,6 L7,3 z" fill="#c0392b"/></marker>
+  </defs>
+
+  <!-- 頂部查詢條 -->
+  <rect x="16" y="12" width="728" height="34" rx="7" fill="#fff3a8" stroke="#ca6f1e" stroke-width="1.8"/>
+  <text x="380" y="34" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2c2c2c">查詢目標：kiwi（memtable 裡沒有，往磁碟分層做三層定位）</text>
+
+  <!-- 左半部：步驟 1（記憶體：決定哪個檔案） -->
+  <rect x="16" y="60" width="388" height="282" rx="9" fill="#eef6fc" stroke="#2471a3" stroke-width="2"/>
+  <text x="30" y="84" font-size="13.5" font-weight="700" fill="#2471a3">① 找哪個檔案（記憶體：Manifest 範圍 + 布隆過濾器）</text>
+
+  <!-- L0 區塊 -->
+  <rect x="30" y="96" width="360" height="96" rx="6" fill="#fffaf0" stroke="#ca6f1e" stroke-width="1.5"/>
+  <text x="42" y="115" font-size="12" font-weight="700" fill="#ca6f1e">L0（範圍重疊 → 由新到舊逐個看）</text>
+
+  <rect x="42" y="124" width="336" height="26" rx="4" fill="#fff" stroke="#cfc5a8" stroke-dasharray="4,3"/>
+  <text x="52" y="141" font-size="11.5" font-family="monospace" fill="#6b6457">SST-9 [banana~peach] 新</text>
+  <text x="368" y="141" text-anchor="end" font-size="11.5" font-weight="700" fill="#ca6f1e">布隆：無 ✗ 跳過</text>
+
+  <rect x="42" y="156" width="336" height="26" rx="4" fill="#fff" stroke="#cfc5a8" stroke-dasharray="4,3"/>
+  <text x="52" y="173" font-size="11.5" font-family="monospace" fill="#6b6457">SST-8 [apple~mango]  舊</text>
+  <text x="368" y="173" text-anchor="end" font-size="11.5" font-weight="700" fill="#ca6f1e">布隆：無 ✗ 跳過</text>
+
+  <!-- L1 區塊 -->
+  <rect x="30" y="204" width="360" height="126" rx="6" fill="#fff" stroke="#2471a3" stroke-width="1.5"/>
+  <text x="42" y="223" font-size="12" font-weight="700" fill="#2471a3">L1（範圍不重疊 → 二分搜尋直接鎖定唯一檔案）</text>
+
+  <rect x="42" y="232" width="336" height="24" rx="4" fill="#f7f7f7" stroke="#ddd"/>
+  <text x="52" y="248" font-size="11.5" font-family="monospace" fill="#888">SST-3 [apple ~ fig]</text>
+  <text x="368" y="248" text-anchor="end" font-size="11" fill="#888">範圍不符</text>
+
+  <rect x="42" y="262" width="336" height="30" rx="4" fill="#d4efdf" stroke="#1e8449" stroke-width="2.2"/>
+  <text x="52" y="281" font-size="12" font-family="monospace" font-weight="700" fill="#145a32">SST-4 [grape ~ lemon]</text>
+  <text x="368" y="281" text-anchor="end" font-size="11.5" font-weight="700" fill="#1e8449">鎖定 ✓ 布隆：可能有</text>
+
+  <rect x="42" y="298" width="336" height="24" rx="4" fill="#f7f7f7" stroke="#ddd"/>
+  <text x="52" y="314" font-size="11.5" font-family="monospace" fill="#888">SST-5 [mango ~ zebra]</text>
+  <text x="368" y="314" text-anchor="end" font-size="11" fill="#888">範圍不符</text>
+
+  <!-- 右上：步驟 2（記憶體：SST-4 的稀疏索引） -->
+  <rect x="444" y="60" width="300" height="132" rx="9" fill="#f5eef8" stroke="#8e44ad" stroke-width="2"/>
+  <text x="458" y="84" font-size="13.5" font-weight="700" fill="#8e44ad">② 找哪個區塊（記憶體：SST-4 索引）</text>
+  <text x="458" y="102" font-size="11" fill="#6b6457">每個 SSTable 各自有索引 → 查 SST-4 自己的</text>
+
+  <rect x="460" y="112" width="268" height="22" rx="4" fill="#fff" stroke="#ccc"/>
+  <text x="594" y="127" text-anchor="middle" font-size="11.5" font-family="monospace" fill="#6b6457">grape → 位置 0</text>
+
+  <rect x="460" y="138" width="268" height="26" rx="4" fill="#fdecea" stroke="#c0392b" stroke-width="2"/>
+  <text x="594" y="155" text-anchor="middle" font-size="12" font-family="monospace" font-weight="700" fill="#c0392b">honey → 位置 4096（命中區塊！）</text>
+
+  <rect x="460" y="168" width="268" height="18" rx="4" fill="#fff" stroke="#ccc"/>
+  <text x="594" y="181" text-anchor="middle" font-size="11" font-family="monospace" fill="#6b6457">lemon → 位置 8192</text>
+
+  <!-- 右下：步驟 3（磁碟：讀取區塊） -->
+  <rect x="444" y="218" width="300" height="124" rx="9" fill="#eafaf1" stroke="#1e8449" stroke-width="2"/>
+  <text x="458" y="242" font-size="13.5" font-weight="700" fill="#1e8449">③ 找哪一筆（磁碟：只讀這 1 塊！）</text>
+  <text x="458" y="261" font-size="11.5" fill="#6b6457">讀取 SST-4 位置 4096 起（4KB）</text>
+
+  <rect x="458" y="272" width="272" height="34" rx="5" fill="#fff" stroke="#1e8449" stroke-width="1.8"/>
+  <text x="594" y="294" text-anchor="middle" font-size="12.5" font-family="monospace">honey=6 | jam=7 | <tspan fill="#145a32" font-weight="700">kiwi=8</tspan></text>
+
+  <text x="594" y="328" text-anchor="middle" font-size="12" font-weight="700" fill="#145a32">✓ 命中 kiwi=8！全流程只讀 1 次磁碟</text>
+
+  <!-- 箭頭 1→2 與 2→3 -->
+  <path d="M 378 277 C 418 277, 412 135, 438 135" fill="none" stroke="#1e8449" stroke-width="2.4" marker-end="url(#a5b-green)"/>
+  <path d="M 594 192 L 594 212" stroke="#c0392b" stroke-width="2.4" marker-end="url(#a5b-red)"/>
+</svg>
+<figcaption>圖 6：三層定位查找 kiwi——前兩步都在記憶體完成，一般只有最後一步需要讀一次磁碟</figcaption>
+</figure>
+
+<p>把整個查詢濃縮成一張表，就是非常優雅的<strong>三層定位</strong>：</p>
+<div class="table-wrap"><table>
+<thead>
+<tr>
+  <th>步驟</th>
+  <th>靠什麼</th>
+  <th>所在位置</th>
+  <th>得到什麼</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+  <td><strong>1. 哪個檔案</strong></td>
+  <td>各檔案的 key 範圍（Manifest）+ 布隆過濾器</td>
+  <td>記憶體</td>
+  <td>鎖定 <code>SST-4</code></td>
+</tr>
+<tr>
+  <td><strong>2. 檔案中哪個區塊</strong></td>
+  <td><code>SST-4</code> 自己的稀疏索引</td>
+  <td>記憶體</td>
+  <td>區塊起點 <code>位置 4096</code></td>
+</tr>
+<tr>
+  <td><strong>3. 區塊中哪一筆</strong></td>
+  <td>從磁碟讀出該 4KB 區塊並在內搜尋</td>
+  <td><strong>磁碟（通常只讀 1 次）</strong></td>
+  <td>找到 <code>kiwi=8</code></td>
+</tr>
+</tbody>
+</table></div>
+
+<div class="callout-tip">
+  <strong>這就是為什麼 LSM 查詢沒有想像中慢：</strong>雖然檔案分了很多層，但前兩步（決定哪個檔案、查它的稀疏索引）用的資料通常都在記憶體裡，所以一般情況下<strong>只有第 3 步需要讀一次磁碟</strong>！
+</div>
+
 <h3 id="s-11">階段 5：合併（L0 → L1 壓實與清墓碑）</h3>
 <p>現在 <code>L0</code> 已經累積 2 個檔案，達到門檻！背景執行緒啟動<strong>合併（Compaction）</strong>，把 <code>SST-1</code>、<code>SST-2</code> 以及 <code>L1</code> 中 key 範圍重疊的檔案（目前 L1 是空的）一起做歸併排序：</p>
 
@@ -730,7 +874,7 @@ mango  → 位置 8192</code></pre>
   <text x="436" y="168" font-size="11.5" fill="#2c2c2c">1. 更新 Manifest：登記 SST-3，移除 SST-1、SST-2</text>
   <text x="436" y="184" font-size="11.5" fill="#2c2c2c">2. 刪除磁碟上的舊檔 SST-1、SST-2</text>
 </svg>
-<figcaption>圖 6：Compaction 把重疊的 L0 檔案合併到 L1，順便回收舊版本與墓碑空間</figcaption>
+<figcaption>圖 7：Compaction 把重疊的 L0 檔案合併到 L1，順便回收舊版本與墓碑空間</figcaption>
 </figure>
 
 <h3 id="s-12">階段 6：當機恢復（Manifest + 重放 WAL）</h3>
@@ -786,7 +930,7 @@ mango  → 位置 8192</code></pre>
   <rect x="566" y="122" width="162" height="38" rx="5" fill="#d4efdf" stroke="#1e8449"/>
   <text x="647" y="146" text-anchor="middle" font-size="11.5" font-family="monospace">L1: SST-3 (a,c,d)</text>
 </svg>
-<figcaption>圖 7：Crash Recovery（崩潰恢復）——靠 Manifest 找回磁碟分層，靠 WAL 重建記憶體</figcaption>
+<figcaption>圖 8：Crash Recovery（崩潰恢復）——靠 Manifest 找回磁碟分層，靠 WAL 重建記憶體</figcaption>
 </figure>
 
 <h3 id="s-13">互動教室：一步步親手操作 LSM 引擎</h3>
@@ -944,6 +1088,7 @@ mango  → 位置 8192</code></pre>
   <li class="lv2"><a href="#s-8">三、一個小例子，走完 LSM 六大階段</a></li>
   <li class="lv3"><a href="#s-9">階段 1～3：寫入、刷盤、更新與刪除（墓碑）</a></li>
   <li class="lv3"><a href="#s-10">階段 4：讀取（由新到舊，找到就停）</a></li>
+  <li class="lv3"><a href="#s-10b">深入讀取：三層定位（先找檔案，再找區塊）</a></li>
   <li class="lv3"><a href="#s-11">階段 5：合併（L0 → L1 壓實與清墓碑）</a></li>
   <li class="lv3"><a href="#s-12">階段 6：當機恢復（Manifest + 重放 WAL）</a></li>
   <li class="lv3"><a href="#s-13">互動教室：一步步親手操作 LSM 引擎</a></li>
